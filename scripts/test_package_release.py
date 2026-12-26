@@ -4,6 +4,9 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import stat
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -77,11 +80,14 @@ class PackageTests(unittest.TestCase):
         )
         self.enterContext(patch.object(release, "output", side_effect=self.output))
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.host = "x86_64-pc-windows-msvc"
+        self.smokes = 0
         self.fail_smoke = False
 
     def output(self, command, *args, **kwargs):
         if command == "rustc":
-            return "host: x86_64-pc-windows-msvc"
+            return f"host: {self.host}"
+        self.smokes += 1
         if self.fail_smoke and args[0] == "check":
             raise RuntimeError("smoke failure")
         return '[{"id":"smells/python-empty-except"}]'
@@ -107,6 +113,78 @@ class PackageTests(unittest.TestCase):
                         self.assertEqual(z.getinfo(base + "/LICENSE-MIT").date_time[0], year)
                         self.assertEqual(z.read(base + "/LICENSE-MIT"), b"fixture\n")
                         self.assertEqual(z.read(base + "/lintpile.exe"), b"fixture\n")
+
+    def test_payload_checked_before_smoke_and_publish(self):
+        make = shutil.make_archive
+        Path("target/release/lintpile").write_bytes(b"fixture")
+        for self.host in ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"):
+            release.package(None, self.dist)
+            before = self.snapshot()
+            smokes = self.smokes
+            self.license.write_bytes(self.host.encode())
+            for change in ("missing", "extra", "substitute", "directory"):
+
+                def drift(*args, **kwargs):
+                    stage = Path(kwargs["root_dir"]) / kwargs["base_dir"]
+                    if change != "extra":
+                        (stage / "LICENSE-MIT").unlink()
+                    if change in ("extra", "substitute"):
+                        (stage / "scratch.txt").touch()
+                    if change == "directory":
+                        (stage / "LICENSE-MIT").mkdir()
+                    return make(*args, **kwargs)
+
+                with (
+                    self.subTest(host=self.host, change=change),
+                    patch.object(shutil, "make_archive", drift),
+                ):
+                    with self.assertRaisesRegex(ValueError, "payload"):
+                        release.package(None, self.dist)
+                    self.assertEqual(self.smokes, smokes)
+                    self.assertEqual(self.snapshot(), before)
+            release.package(None, self.dist)
+            self.assertNotEqual(self.snapshot(), before)
+
+    def test_duplicate_and_link_members(self):
+        make = shutil.make_archive
+        Path("target/release/lintpile").touch()
+        for self.host in ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"):
+            for duplicate in (True, False):
+
+                def alter(*args, **kwargs):
+                    path = make(*args, **kwargs)
+                    name = kwargs["base_dir"] + "/LICENSE-MIT"
+                    if path.endswith(".zip"):
+                        with zipfile.ZipFile(path, "a") as archive:
+                            if duplicate:
+                                with self.assertWarns(UserWarning):
+                                    archive.writestr(name, b"copy")
+                            else:
+                                archive.getinfo(name).external_attr = stat.S_IFLNK << 16
+                                archive.comment = b"rewrite central directory"
+                    else:
+                        with tarfile.open(path, "r:gz") as source:
+                            entries = source.getmembers()
+                        with tarfile.open(path, "w:gz") as out:
+                            for entry in entries:
+                                entry.size = 0
+                                if entry.name == name:
+                                    if duplicate:
+                                        out.addfile(entry)
+                                    else:
+                                        entry.type = tarfile.SYMTYPE
+                                        entry.linkname = "README.md"
+                                out.addfile(entry)
+                    return path
+
+                with (
+                    self.subTest(host=self.host, duplicate=duplicate),
+                    patch.object(shutil, "make_archive", alter),
+                ):
+                    with self.assertRaisesRegex(ValueError, "payload"):
+                        release.package(None, self.dist)
+                    self.assertFalse(self.snapshot())
+                    self.assertEqual(self.smokes, 0)
 
     def test_failed_archive_replace_rolls_back_sidecars(self):
         self.dist.mkdir()
