@@ -55,7 +55,7 @@ fn covered(path: &str, mounts: &BTreeSet<String>) -> bool {
         })
 }
 
-fn validate(s: &Snapshot) -> Result<(), String> {
+fn validated_missing(s: &Snapshot) -> Result<BTreeSet<String>, String> {
     let mounts: BTreeSet<_> = s
         .plan
         .mounts
@@ -106,7 +106,7 @@ fn validate(s: &Snapshot) -> Result<(), String> {
             return Err("Expected full object and class paths".into());
         }
     }
-    Ok(())
+    Ok(missing)
 }
 
 fn diagnostic(ctx: &FileContext, id: &str, severity: Severity, msg: String) -> Diagnostic {
@@ -123,7 +123,7 @@ fn diagnostic(ctx: &FileContext, id: &str, severity: Severity, msg: String) -> D
 
 fn analyze(ctx: &FileContext, text: &str) -> Result<Vec<Diagnostic>, String> {
     let s: Snapshot = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    validate(&s)?;
+    let missing = validated_missing(&s)?;
     if !s.plan.complete {
         return Ok(Vec::new());
     }
@@ -132,11 +132,6 @@ fn analyze(ctx: &FileContext, text: &str) -> Result<Vec<Diagnostic>, String> {
         .objects
         .iter()
         .map(|o| (o.path.to_ascii_lowercase(), &o.class))
-        .collect();
-    let missing: BTreeSet<_> = s
-        .missing_packages
-        .iter()
-        .map(|p| p.to_ascii_lowercase())
         .collect();
     let mut out = Vec::new();
     let mut warn = |msg| out.push(diagnostic(ctx, CHAIN, Severity::Warning, msg));
@@ -153,7 +148,10 @@ fn analyze(ctx: &FileContext, text: &str) -> Result<Vec<Diagnostic>, String> {
             ));
         } else if let Some(actual) = classes.get(&target) {
             if !actual.eq_ignore_ascii_case(&dest.class) {
-                warn(format!("{} -> {}: recorded class {} differs from registry class {actual}; verify class redirects",r.path,dest.path,dest.class));
+                warn(format!(
+                    "{} -> {}: recorded class {} differs from registry class {actual}; verify class redirects",
+                    r.path, dest.path, dest.class
+                ));
             }
         }
         edges.insert(r.path.to_ascii_lowercase(), (r.path.as_str(), target));
@@ -214,6 +212,21 @@ mod tests {
         assert!(hits[0].contains("/Game/Lost.Lost"));
         d["plan"]["complete"] = json!(false);
         assert_eq!(run(&d).len(), 0);
+    }
+
+    #[test]
+    fn shared_missing_package_keeps_distinct_object_paths() {
+        let mut d = sample();
+        d["redirectors"][1] = edge("/Game/Old.Two", "/GAME/Lost.Lost_C");
+        d["missing_packages"] = json!(["/game/lost"]);
+        let hits = run(&d);
+        assert_eq!(hits.len(), 2);
+        assert!(hits
+            .iter()
+            .any(|h| h.contains("/Game/Old.Two -> /GAME/Lost.Lost_C")));
+        assert!(hits
+            .iter()
+            .any(|h| h.contains("/Game/Old.Three -> /Game/Lost.Lost")));
     }
 
     #[test]
