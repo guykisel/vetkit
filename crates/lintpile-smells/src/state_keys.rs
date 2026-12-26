@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::literal_ids::{
-    candidates, first_argument, matches_api, read, script_language, valid_name, FirstArgument,
+    candidates, first_argument, matches_api, script_language, valid_name, FirstArgument,
 };
 use anyhow::{ensure, Result};
 use ast_grep_language::LanguageExt;
@@ -101,7 +101,7 @@ impl Linter for StateKeysLinter {
             let complete = spec.sources.iter().all(|p| {
                 files
                     .get(Utf8Path::new(p))
-                    .and_then(|f| read(ctx, f, cfg))
+                    .and_then(|f| ctx.read_text(f, cfg))
                     .is_some_and(|text| facts.collect(spec, Utf8Path::new(p), &text))
             });
             if complete {

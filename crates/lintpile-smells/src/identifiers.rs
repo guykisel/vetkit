@@ -1,7 +1,7 @@
 //! Exact membership in a project-declared closed catalog; hints are secondary.
 mod extract;
 
-use crate::literal_ids::{candidates, literal_extension, read, script_language, valid_name};
+use crate::literal_ids::{candidates, literal_extension, script_language, valid_name};
 use anyhow::{ensure, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use lintpile_core::{
@@ -134,7 +134,7 @@ impl Inputs<'_> {
         parse: impl FnOnce(&str) -> Option<extract::Values>,
     ) -> Option<Vec<(String, Location)>> {
         let path = Utf8Path::new(source);
-        let text = read(self.ctx, self.files.get(path)?, self.cfg)?;
+        let text = self.ctx.read_text(self.files.get(path)?, self.cfg)?;
         // Parsers yield fields in source order. Walk each prefix once, even
         // when a minified JSON file puts thousands of IDs on a single line.
         let mut cursor = 0;
