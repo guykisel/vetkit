@@ -19,6 +19,8 @@ pub enum ChangeScope {
     Staged,
     /// Changes relative to a base ref / revision / changelist.
     SinceRef(String),
+    /// Current local files opened in one pending Perforce changelist.
+    PendingChangelist(String),
 }
 
 /// Pluggable VCS interface supporting Git, Perforce, Epic's Lore, and arbitrary filesystems.
@@ -156,7 +158,7 @@ impl VcsProvider for FsProvider {
     }
 
     fn changed_files(&self, _scope: &ChangeScope) -> Result<Vec<Utf8PathBuf>> {
-        bail!("--changed/--staged/--since require a VCS (git, perforce, or lore); none detected")
+        bail!("--changed/--staged/--since/--changelist require a VCS (git, perforce, or lore); none detected")
     }
 }
 
@@ -197,6 +199,7 @@ impl VcsProvider for GitProvider {
             Ok(())
         };
         match scope {
+            ChangeScope::PendingChangelist(_) => bail!("--changelist requires Perforce"),
             ChangeScope::WorkingTree => {
                 collect(&["diff", "--name-only", "-z", "--diff-filter=ACMR"])?;
                 collect(&[
@@ -289,6 +292,9 @@ impl VcsProvider for PerforceProvider {
                 let args = ["-ztag", "fstat", "-Ro", "-T", "clientFile", "..."];
                 parse_p4_paths(&self.root, &run_vcs_cmd("p4", &self.root, &args)?)
             }
+            ChangeScope::PendingChangelist(cl) => {
+                perforce_pending(&self.root, cl, |args| run_vcs_cmd("p4", &self.root, args))
+            }
             ChangeScope::SinceRef(cl) => {
                 perforce_since(&self.root, cl, |args| run_vcs_cmd("p4", &self.root, args))
             }
@@ -300,6 +306,47 @@ impl VcsProvider for PerforceProvider {
         let _ = run_vcs_cmd("p4", &self.root, &["edit", abs_path.as_str()])?;
         Ok(())
     }
+}
+
+fn perforce_pending(
+    root: &Utf8Path,
+    cl: &str,
+    mut p4: impl FnMut(&[&str]) -> Result<String>,
+) -> Result<Vec<Utf8PathBuf>> {
+    if cl != "default" {
+        if !cl
+            .parse::<u32>()
+            .is_ok_and(|n| n > 0 && n.to_string() == cl)
+        {
+            bail!("--changelist requires a positive Perforce change number or default");
+        }
+        // An empty fstat result alone cannot distinguish an empty change from a foreign one.
+        let info = p4(&["-ztag", "-F", "%clientName%", "info", "-s"])?;
+        let client = info.trim();
+        if client.is_empty() || client == "*unknown*" || client.lines().count() != 1 {
+            bail!("expected an active Perforce client");
+        }
+        let found = p4(&[
+            "-ztag", "-F", "%change%", "changes", "-s", "pending", "-c", client, "-e", cl, "-r",
+            "-m", "1",
+        ])?;
+        if found.trim() != cl {
+            bail!("expected pending Perforce changelist {cl} in client {client}");
+        }
+    }
+    // fstat -e also emits a free-form description even with -T. Filter records instead.
+    let filter = format!("change={cl}");
+    let output = p4(&[
+        "-ztag",
+        "fstat",
+        "-Ro",
+        "-F",
+        &filter,
+        "-T",
+        "clientFile,action,change",
+        "...",
+    ])?;
+    mapped_files(root, &output, Some(cl))
 }
 
 fn perforce_since(
@@ -337,6 +384,15 @@ fn perforce_since(
     }
     let range = format!("...@{first},#head");
     let output = p4(&["-ztag", "fstat", "-T", "clientFile,headAction", &range])?;
+    mapped_files(root, &output, None)
+}
+
+fn mapped_files(root: &Utf8Path, output: &str, pending: Option<&str>) -> Result<Vec<Utf8PathBuf>> {
+    let tag = if pending.is_some() {
+        "... action "
+    } else {
+        "... headAction "
+    };
     let mut files = BTreeSet::new();
     let mut lines = output.lines();
     while let Some(line) = lines.next() {
@@ -346,8 +402,13 @@ fn perforce_since(
         let rel = p4_client_path(root, line)?;
         let action = lines
             .next()
-            .and_then(|s| s.strip_prefix("... headAction "))
-            .context("expected headAction for mapped p4 fstat record")?;
+            .and_then(|s| s.strip_prefix(tag))
+            .context("expected action for mapped p4 fstat record")?;
+        if let Some(cl) = pending {
+            if lines.next().and_then(|s| s.strip_prefix("... change ")) != Some(cl) {
+                bail!("expected changelist {cl} for {rel}");
+            }
+        }
         match action {
             "delete" | "move/delete" => {}
             "add" | "edit" | "move/add" | "branch" | "integrate" => {
@@ -356,7 +417,7 @@ fn perforce_since(
                 }
                 files.insert(rel);
             }
-            _ => bail!("unexpected Perforce headAction for {rel}: {action}"),
+            _ => bail!("unexpected Perforce action for {rel}: {action}"),
         }
     }
     Ok(files.into_iter().collect())
@@ -416,6 +477,7 @@ impl VcsProvider for LoreProvider {
     fn changed_files(&self, scope: &ChangeScope) -> Result<Vec<Utf8PathBuf>> {
         let args: Vec<&str> = match scope {
             ChangeScope::WorkingTree | ChangeScope::Staged => vec!["status", "--short"],
+            ChangeScope::PendingChangelist(_) => bail!("--changelist requires Perforce"),
             ChangeScope::SinceRef(rev) => vec!["diff", "--name-only", rev.as_str()],
         };
         let out = run_vcs_cmd(&self.bin, &self.root, &args)?;
@@ -525,6 +587,63 @@ mod tests {
             Manifest::from([("../escape".into(), vec![])])
         )
         .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_requires_exact_client_and_change_before_accepting_empty_results() -> Result<()> {
+        let root = Utf8Path::new("workspace");
+        for invalid in ["", "0", "@4", "-1", "4|change=5", "+4", "04", "4294967296"] {
+            assert!(perforce_pending(root, invalid, |_| panic!("unexpected p4 call")).is_err());
+        }
+        let select = |client: &str, found: &str| {
+            perforce_pending(root, "4", |args| match args {
+                ["-ztag", "-F", "%clientName%", "info", "-s"] => Ok(client.into()),
+                ["-ztag", "-F", "%change%", "changes", "-s", "pending", "-c", "fixture", "-e", "4", "-r", "-m", "1"] => {
+                    Ok(found.into())
+                }
+                ["-ztag", "fstat", "-Ro", "-F", "change=4", "-T", "clientFile,action,change", "..."] => {
+                    Ok(String::new())
+                }
+                _ => panic!("unexpected query: {args:?}"),
+            })
+        };
+        for client in ["", "*unknown*", "a\nb"] {
+            assert!(select(client, "4").is_err());
+        }
+        for wrong in ["", "5", "4\n5"] {
+            assert!(select("fixture", wrong).is_err());
+        }
+        assert_eq!(select("fixture\r\n", "4\n")?, Vec::<Utf8PathBuf>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_checks_membership_and_every_live_mapping() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(temp.path()).unwrap();
+        std::fs::write(root.join("asset.py"), "pass\n")?;
+        let scan = |extra: &str| {
+            perforce_pending(root, "default", |args| {
+                assert!(args.contains(&"change=default"));
+                Ok(format!(
+                    "... clientFile {root}/asset.py\n... action add\n... change default\n\n{extra}"
+                ))
+            })
+        };
+        let record = |path: &str, action: &str, cl: &str| {
+            format!("... clientFile {root}/{path}\n... action {action}\n... change {cl}\n")
+        };
+        for action in ["delete", "move/delete"] {
+            assert_eq!(
+                scan(&record("gone.py", action, "default"))?,
+                [Utf8PathBuf::from("asset.py")]
+            );
+        }
+        assert!(scan(&record("asset.py", "edit", "4")).is_err());
+        assert!(scan(&record("missing.py", "move/add", "default")).is_err());
+        assert!(scan(&record("../asset.py", "delete", "default")).is_err());
+        assert!(scan("... depotFile //depot/unmapped.py").is_err());
         Ok(())
     }
 

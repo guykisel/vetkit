@@ -3,6 +3,7 @@ pub mod cache;
 mod fix_files;
 mod provenance;
 pub mod rule_tests;
+mod scope;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -30,7 +31,7 @@ use crate::cache::TextState;
 pub struct RunOptions {
     /// Explicit paths (files or directories) to analyze; empty means workspace root.
     pub paths: Vec<Utf8PathBuf>,
-    /// Optional VCS change scope (`--changed`, `--staged`, `--since`).
+    /// Optional VCS change scope (`--changed`, `--staged`, `--since`, `--changelist`).
     pub change_scope: Option<ChangeScope>,
     /// Pin the same exact submission used to resolve the staged policy.
     pub submission: Option<Arc<lintpile_vcs::Submission>>,
@@ -151,21 +152,8 @@ impl Engine {
         let run_start = Instant::now();
         let mut metrics = RunMetrics::new_now();
 
+        options.validate_scope()?;
         let staged = matches!(options.change_scope, Some(ChangeScope::Staged));
-        if options.change_scope.is_some() {
-            ensure!(
-                options.paths.is_empty(),
-                "use either explicit paths or a VCS scope"
-            );
-        }
-        ensure!(
-            !staged || !options.apply_fixes,
-            "staged files are read-only, use check --staged"
-        );
-        ensure!(
-            staged || options.submission.is_none(),
-            "submissions require staged scope"
-        );
         let mut staged_diagnostics = Vec::new();
         let snapshot = if staged
             && (options.submission.is_some()
