@@ -2,7 +2,7 @@
 use ast_grep_core::{tree_sitter::StrDoc, Node};
 use ast_grep_language::SupportLang;
 use camino::Utf8Path;
-use lintpile_core::{LintpileConfig, Location, Span, WorkspaceContext, WorkspaceFileSummary};
+use lintpile_core::{Location, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn valid_name(s: &str, allow_dollar: bool) -> bool {
@@ -13,27 +13,6 @@ pub(super) fn valid_name(s: &str, allow_dollar: bool) -> bool {
                 || (allow_dollar && b == b'$')
                 || (i > 0 && b.is_ascii_digit())
         })
-}
-
-pub(super) fn read(
-    ctx: &WorkspaceContext,
-    file: &WorkspaceFileSummary,
-    cfg: &LintpileConfig,
-) -> Option<String> {
-    if file.is_binary
-        || file.metadata.is_symlink
-        || file.metadata.size > cfg.workspace.max_text_read_bytes
-    {
-        return None;
-    }
-    let bytes = ctx
-        .fs
-        .read_prefix(&file.rel_path, file.size.checked_add(1)?)
-        .ok()?;
-    if bytes.len() != file.size || bytes.contains(&0) {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
 }
 
 // Walk the parsed chain, not the source spelling: whitespace and comments
