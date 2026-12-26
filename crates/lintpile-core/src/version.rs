@@ -19,30 +19,48 @@ pub fn version_satisfies(actual: &str, requirement: &str) -> bool {
     })
 }
 
-fn clause_satisfies(actual_v: Version, op: &str, rhs_v: Version) -> bool {
+#[derive(Clone, Copy)]
+enum Operator {
+    Less,
+    LessEqual,
+    Equal,
+    NotEqual,
+    GreaterEqual,
+    Greater,
+}
+
+fn clause_satisfies(actual: Version, op: Operator, rhs: Version) -> bool {
     match op {
-        ">=" => actual_v >= rhs_v,
-        "<=" => actual_v <= rhs_v,
-        ">" => actual_v > rhs_v,
-        "<" => actual_v < rhs_v,
-        "!=" => actual_v != rhs_v,
-        _ => actual_v == rhs_v,
+        Operator::Less => actual < rhs,
+        Operator::LessEqual => actual <= rhs,
+        Operator::Equal => actual == rhs,
+        Operator::NotEqual => actual != rhs,
+        Operator::GreaterEqual => actual >= rhs,
+        Operator::Greater => actual > rhs,
     }
 }
 
-fn split_operator(clause: &str) -> (&'static str, &str) {
-    const OPS: &[&str] = &[">=", "<=", "==", "!=", ">", "<", "="];
-    for &op in OPS {
-        if let Some(rest) = clause.strip_prefix(op) {
+fn split_operator(clause: &str) -> (Operator, &str) {
+    // Recognize longer spellings before their single-character prefixes.
+    for (prefix, op) in [
+        (">=", Operator::GreaterEqual),
+        ("<=", Operator::LessEqual),
+        ("==", Operator::Equal),
+        ("!=", Operator::NotEqual),
+        (">", Operator::Greater),
+        ("<", Operator::Less),
+        ("=", Operator::Equal),
+    ] {
+        if let Some(rest) = clause.strip_prefix(prefix) {
             return (op, rest.trim());
         }
     }
-    ("==", clause)
+    (Operator::Equal, clause)
 }
 
 // Requirements use numeric comparison, not SemVer ordering. Check suffix syntax
 // before dropping it so a typo cannot turn a malformed bound into a match.
-fn parse_clause(clause: &str) -> Option<(&str, Version)> {
+fn parse_clause(clause: &str) -> Option<(Operator, Version)> {
     let (op, rhs) = split_operator(clause);
     let mut numbers = rhs.strip_prefix('v').unwrap_or(rhs);
     for separator in ['+', '-'] {
@@ -128,6 +146,26 @@ fn parse_version_tuple(raw: &str) -> Option<Version> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comparisons_distinguish_below_equal_and_above() {
+        for (requirement, expected) in [
+            ("<5.4", [true, false, false]),
+            ("<=5.4", [true, true, false]),
+            (">5.4", [false, false, true]),
+            (">=5.4", [false, true, true]),
+            ("!=5.4", [true, false, true]),
+            ("==5.4", [false, true, false]),
+            ("=5.4", [false, true, false]),
+            ("5.4", [false, true, false]),
+            (">=5.4, <5.4.1", [false, true, false]),
+        ] {
+            let actual = ["5.3", "5.4", "5.4.1"].map(|v| version_satisfies(v, requirement));
+            assert_eq!(actual, expected, "{requirement}");
+            assert!(version_satisfies("unknown", requirement));
+        }
+        assert_eq!(validate_requirement(">8, =>6, <<7"), Err("=>6"));
+    }
 
     #[test]
     fn version_predicates_require_complete_clauses() {
