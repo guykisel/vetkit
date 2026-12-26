@@ -14,7 +14,7 @@ Corpus, schema and feature checks are separate. Development utility versions and
 
 - **Python utilities** — Run `mise run check-python` for lint, format, type and unit checks. Follow the [tooling policy](../CONTRIBUTING.md#choosing-and-testing-tools) when adding automation.
 - **Typecheck**: `mise run check` (`cargo check --workspace --all-targets`)
-- **Unit + Property (`proptest`) + Snapshot (`insta`) Tests**: `mise run test` (`cargo nextest run --workspace`)
+- **Unit + Property (`proptest`) + Snapshot (`insta`) Tests**: `mise run test` (`cargo nextest run --locked --workspace --profile lintpile`). The [local profile](../.config/nextest.toml) reports tests still running after 15 seconds and stops a test after five minutes. For intentional long runs, omit `--profile lintpile` to use nextest defaults. GitHub CI uses `cargo test` including doc tests, not this profile.
 - **Inline Rule Fixture Tests (`ruleid:` / `ok:` / `.fixed`)**: `mise run test-rules`
 - **Format + Clippy + Dependency Audit**: `mise run lint` (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo deny check`)
 - **Self-Check (Dogfooding)**: `mise run vet` (runs `lintpile-files`, `lintpile-smells`, `lintpile-arch` and `lintpile-unreal` without the cache against this repository)
@@ -29,6 +29,13 @@ After any code or rule change, verify **`mise run test`**, **`mise run test-rule
 After configuration changes, run `mise run schema` and `mise run schema-check`. For packaging or feature changes also run `mise run features`. The [roadmap](roadmap.md) tracks remaining validation work.
 
 ## Diagnostics and performance
+
+Development and test builds keep line tables for dependencies outside the workspace. This saves disk space while retaining source locations in backtraces. Workspace crates keep their normal debug settings. To inspect dependency variables, set the following in local `.cargo/config.toml` (Cargo configuration overrides the manifest):
+
+```toml
+[profile.dev.package."*"]
+debug = "full"
+```
 
 - **Structured diagnostics**: `lintpile check --no-cache --format agent` emits structured JSON (`lintpile.agent.v2`) with optional spans, source snippets, `fix.safety`, structured `hint.steps`, and `recommended_next_command`. Read findings, source coverage and enforcement separately. Use `--require-source` to block oversized, binary or invalid UTF-8 inputs at expected source paths.
 - **Inspect any rule**: `lintpile explain <rule_id> --format json`

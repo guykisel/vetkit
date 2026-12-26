@@ -1,6 +1,6 @@
 //! Span-preserving Unreal Engine dialect `.ini` parser and static rules.
 //!
-//! Supports Unreal's array mutation prefixes (`+`, `-`, `.`, `!`), `;` / `#` comments,
+//! Supports Unreal's array mutation prefixes (`+`, `-`, `.`, `!`), `;` / `#` / `//` comments,
 //! `[Section]` headers, duplicate plain-key shadowing detection, dev/cheat `CVar` leakage
 //! checks in `Default*.ini` / `Shipping*.ini`, and syntax checks for known redirect settings.
 
@@ -73,6 +73,28 @@ pub fn parse_unreal_ini(text: &str) -> ParsedIni {
     parsed
 }
 
+// The standard Unreal reader removes unquoted // comments before testing
+// the outer brackets. A `]` inside the name does not end the header early.
+fn section_header(line: &str) -> Option<&str> {
+    let mut rest = line.trim_start().strip_prefix('[')?;
+    let mut quoted = false;
+    let mut chars = rest.char_indices();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '\\' if quoted => {
+                chars.next();
+            }
+            '/' if !quoted && chars.as_str().starts_with('/') => {
+                rest = &rest[..at];
+                break;
+            }
+            _ => (),
+        }
+    }
+    rest.trim_end().strip_suffix(']')
+}
+
 // rule-source: unreal/ini-syntax-error parse
 fn parse_ini_line<'a>(
     line: &'a str,
@@ -82,7 +104,11 @@ fn parse_ini_line<'a>(
     parsed: &mut ParsedIni,
 ) {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+    if trimmed.is_empty()
+        || trimmed.starts_with(';')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+    {
         return;
     }
 
@@ -90,8 +116,7 @@ fn parse_ini_line<'a>(
     let span = Span::new(line_start + leading, line_start + line_len);
 
     if trimmed.starts_with('[') {
-        if let Some(end_bracket) = trimmed.find(']') {
-            let section_name = trimmed[1..end_bracket].trim();
+        if let Some(section_name) = section_header(trimmed).map(str::trim) {
             // A closed header changes section even when its name is empty.
             // None means no header yet; an unclosed line leaves the state alone.
             *current_section = Some(section_name);
@@ -103,7 +128,12 @@ fn parse_ini_line<'a>(
             }
         } else {
             parsed.errors.push(IniSyntaxError {
-                message: "Unclosed INI section header (missing `]`)".to_string(),
+                message: if trimmed.contains(']') {
+                    "INI section header must end with `]` before any // comment"
+                } else {
+                    "Unclosed INI section header (missing `]`)"
+                }
+                .to_string(),
                 span,
             });
         }
@@ -181,10 +211,12 @@ pub fn is_unreal_ini_file(ctx: &FileContext) -> bool {
             .any(|prefix| name.starts_with(prefix)))
         || ctx.text().is_some_and(|t| {
             t.strip_prefix('\u{feff}').unwrap_or(t).lines().any(|line| {
-                let line = line.trim_start();
-                ["[/Script/", "[CoreRedirects]"].iter().any(|marker| {
-                    line.get(..marker.len())
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(marker))
+                section_header(line).is_some_and(|name| {
+                    name.eq_ignore_ascii_case("CoreRedirects")
+                        || (name
+                            .get(.."/Script/".len())
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/Script/"))
+                            && !name.contains(['[', ']']))
                 })
             })
         })
@@ -499,6 +531,62 @@ mod tests {
     }
 
     #[test]
+    fn full_line_comments_preserve_ordered_assignments_and_duplicate_evidence() {
+        for newline in ["\n", "\r\n"] {
+            let source = [
+                "\u{feff}// before the first section",
+                "  [Game] // settings",
+                "// note",
+                "// K=ignored",
+                "  // K=ignored again",
+                "; K=ignored",
+                "# K=ignored",
+                "K=\"https://example.org/é\"",
+                "\t// [Other]",
+                "K=last",
+            ]
+            .join(newline);
+            let parsed = parse_unreal_ini(&source);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let entries: Vec<_> = parsed
+                .entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.section.as_str(),
+                        e.key.as_str(),
+                        e.value.as_str(),
+                        &source[e.span.start..e.span.end],
+                    )
+                })
+                .collect();
+            assert_eq!(
+                entries,
+                [
+                    (
+                        "Game",
+                        "K",
+                        "\"https://example.org/é\"",
+                        "K=\"https://example.org/é\""
+                    ),
+                    ("Game", "K", "last", "K=last"),
+                ]
+            );
+            let path = "Config/DefaultEngine.ini";
+            let ctx = FileContext::from_bytes(path.into(), path.into(), source.as_bytes().to_vec());
+            let hits = check_ini_file(&ctx, &UnrealLinterConfig::default());
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].rule_id, RULE_INI_DUPLICATE_KEY);
+            assert_eq!(hits[0].location.span, Some(parsed.entries[1].span));
+            assert_eq!(hits[0].related.len(), 1);
+            assert_eq!(
+                hits[0].related[0].location.span,
+                Some(parsed.entries[0].span)
+            );
+        }
+    }
+
+    #[test]
     fn unnamed_entries_keep_syntax_checks_without_orphan_errors() {
         let source = "Before=1\r\n[]\r\nK=1\r\nK=2\r\n=bad\r\n[Game]\r\nK=3\r\n";
         let parsed = parse_unreal_ini(source);
@@ -698,6 +786,75 @@ net.AllowCheats=0
     }
 
     #[test]
+    fn header_recovery_uses_the_outer_brackets_and_keeps_quoted_slashes() {
+        // Outside quotes a backslash cannot hide the start of a comment.
+        assert_eq!(section_header(r"[Folder\// note]"), None);
+        assert_eq!(section_header(r#"["a\"//b"] // note"#), Some(r#""a\"//b""#));
+        let parsed = parse_unreal_ini(
+            "[Game]\n[CoreRedirects]junk\nA=1\n[CoreRedirects][Game]\nB=2\n[\"a//b\"] // note\nC=3\n",
+        );
+        assert_eq!(parsed.errors.len(), 1);
+        let sections: Vec<_> = parsed.entries.iter().map(|e| e.section.as_str()).collect();
+        assert_eq!(sections, ["Game", "CoreRedirects][Game", "\"a//b\""]);
+    }
+
+    #[test]
+    fn discovery_and_parsing_require_a_complete_section_header() {
+        let cfg = UnrealLinterConfig::default();
+        for (section, entry) in [
+            ("CoreRedirects", "+ClassRedirects=(OldName=Bad)"),
+            (
+                "/Script/Engine.Engine",
+                "+ActiveGameNameRedirects=(OldGameName=Bad)",
+            ),
+        ] {
+            for (suffix, recognized, syntax_error) in [
+                (" \t", true, false),
+                ("// comment ]", true, false),
+                ("  // [Game]", true, false),
+                ("junk", false, true),
+                (" ; note", false, true),
+                (" # note", false, true),
+                ("[Game]", false, false),
+            ] {
+                let header = format!("[{section}]{suffix}");
+                let source = format!("[Game]\r\n{header}\r\n{entry}\r\n");
+                let plugin = FileContext::from_bytes(
+                    "Plugin.ini".into(),
+                    "Plugin.ini".into(),
+                    source.as_bytes().to_vec(),
+                );
+                assert_eq!(is_unreal_ini_file(&plugin), recognized, "{header}");
+                let source =
+                    format!("{source}[CoreRedirects]\r\n+ClassRedirects=(OldName=Last)\r\n");
+                let path = "Config/DefaultEngine.ini";
+                let ctx = FileContext::from_bytes(path.into(), path.into(), source.into_bytes());
+                let hits = check_ini_file(&ctx, &cfg);
+                let actual: Vec<_> = hits
+                    .iter()
+                    .map(|hit| {
+                        (
+                            hit.rule_id.as_str(),
+                            ctx.snippet(hit.location.span.unwrap()).unwrap(),
+                        )
+                    })
+                    .collect();
+                let mut expected = Vec::new();
+                if syntax_error {
+                    expected.push((RULE_INI_SYNTAX_ERROR, header.as_str()));
+                } else if recognized {
+                    expected.push((RULE_INI_INVALID_REDIRECTOR, entry));
+                }
+                expected.push((
+                    RULE_INI_INVALID_REDIRECTOR,
+                    "+ClassRedirects=(OldName=Last)",
+                ));
+                assert_eq!(actual, expected, "{header}");
+            }
+        }
+    }
+
+    #[test]
     fn standalone_ini_discovery_preserves_redirects_across_header_case() {
         let cfg = UnrealLinterConfig::default();
         for (header, entry) in [
@@ -722,6 +879,7 @@ net.AllowCheats=0
         // the section itself would never select a redirect schema.
         for header in [
             "[CoreRedirectsExtra]",
+            "[ CoreRedirects ]",
             "[/Scripts/Game]",
             ";[coreredirects]",
             "[Tool]",

@@ -1,20 +1,17 @@
 """Integration test of Git signature verification with disposable SSH keys."""
 
-import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
+from git_fixture import isolated_git
 from verify_release_tag import verify_tag
 
 
 class TagTests(unittest.TestCase):
     def test_release_policy(self):
-        # Git hooks can export paths that would redirect fixture writes into the checkout.
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        with patch.dict(os.environ, clean, clear=True), tempfile.TemporaryDirectory() as tmp:
+        with isolated_git(), tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repository"
             subprocess.run(["git", "init", "--quiet", "--bare", repo], check=True)
