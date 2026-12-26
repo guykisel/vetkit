@@ -219,6 +219,12 @@ pub trait Linter: Send + Sync {
         false
     }
 
+    /// Configuration-aware graph selection. Metadata-only graphs need not
+    /// opt into source coverage to request companions.
+    fn needs_workspace_manifest(&self, path: &camino::Utf8Path, _config: &LintpileConfig) -> bool {
+        self.is_workspace_manifest(path)
+    }
+
     /// Additional analysis inputs that are absent from the workspace configuration.
     fn cache_key(&self) -> &str {
         self.name()

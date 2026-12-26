@@ -76,6 +76,7 @@ Keep product-specific behavior in adapters. Share policy across them when the un
 
 - Across engines, prefer a maintained format reader that meets the rule's version, resource and diagnostic needs. Default to `binrw` for custom byte-aligned records and bounded binary headers. Choose a specialist when the layout or input requires it. Justify handwritten parsing with a concrete gap or measurements. See [choosing a binary reader](quality-standards.md#choosing-a-binary-reader).
 - Separate findings, coverage and enforcement. Show skipped inputs and unavailable capabilities even when policy passes.
+- Distinguish an observed change from a possible consequence. Moving a comparison ahead of a relevancy check can make it run for more actor–connection pairs. Show which pairs now reach it and why. An agent can inspect the callers for another guard without a load test. Leave the actual server cost open unless measured.
 - Before calling a missing finding a fix, verify that the rule ran with comparable inputs, dependencies and policy. Check whether a suppression or baseline hid the result. If you cannot establish why it disappeared, record it as unresolved. See the [scoped clone example](rule-testing-strategy.md#compare-clone-checks-across-scopes).
 - Identify the snapshot, relevant configuration, versions and target so someone can reproduce a result. Disclose when settings and analyzed files come from different snapshots.
 - Explain the evidence, impact and remedy to people. Give editors, agents and CI stable identifiers and versioned structured output. Plan migrations for incompatible changes.
@@ -85,11 +86,13 @@ Keep product-specific behavior in adapters. Share policy across them when the un
 
 Make the first useful check easy to run with little or no configuration. Choose defaults that surface high-confidence, actionable problems. Group repeated reports, keep opinionated checks opt-in and make exceptions easy to scope. Show which settings took effect and how to correct a mistake.
 
-Try the same task as a person and through an agent. A person should be able to locate the issue, understand the next step and verify the fix. An agent should be able to do the same using structured output and predictable exit codes without parsing prose.
+Design for a coding agent to resolve routine findings during an edit, before a build or human review. Use structured output and predictable exit codes so the agent can investigate, revise and recheck without parsing prose. Involve a person when the next step needs permission or a decision about intended behavior. Test the same task with and without an agent.
 
 Let teams start with a single check, vendor selected packs, add private rules and ratchet policy against a baseline. Keep optional integrations optional for standalone and disconnected use.
 
 Measure time to the first actionable result and total time on representative projects. Include cold starts, repeated edits, full scans, memory and I/O. Compare with the existing workflow, including any CI wait the check can avoid. Track regressions and test recovery from missing tools, interrupted runs and stale caches. Bound resource use and make incomplete work visible. Compare incremental, cached and parallel results with a full scan of equivalent inputs under the same reporting scope.
+
+For agent workflows, measure time from edit to verified resolution. Count human interventions, unresolved findings and incorrect resolutions separately. Check that the requested behavior still works, even when the quickest way to silence a finding would be to undo the change.
 
 ## Review a change
 

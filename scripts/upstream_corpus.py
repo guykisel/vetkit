@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import evaluate_corpus
 from evaluate_corpus import digest, record_ids
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,6 +182,90 @@ def scan(exe, archive, prefix, budget, output_path=None):
         }
 
 
+def policy_id(binary):
+    # A change to staging, scanner flags or diagnostic normalization invalidates reuse.
+    sources = [Path(__file__), Path(evaluate_corpus.__file__)]
+    return digest([binary, *(hashlib.sha256(path.read_bytes()).hexdigest() for path in sources)])
+
+
+def cursor(selection, offset, failures):
+    return f"{offset}:{failures}:{digest([selection, offset, failures])}"
+
+
+def resume(token, selection, total):
+    if token is None:
+        return 0, 0
+    offset, failures, _ = token.split(":")
+    start, failed = int(offset), int(failures)
+    if not (0 <= failed <= start < total and token == cursor(selection, start, failed)):
+        raise ValueError("stale continuation")
+    return start, failed
+
+
+def cached(directory, key):
+    try:
+        record = json.loads(bounded(directory / f"{key}.json", 4096))
+        value = record["result"]
+        if (
+            record["digest"] == digest([key, value])
+            and value["status"] == "scanned"
+            and set(value) == {"status", "sources", "findings", "identity"}
+            and type(value["sources"]) is int
+            and value["sources"] > 0
+            and type(value["findings"]) is int
+            and value["findings"] >= 0
+            and re.fullmatch("[0-9a-f]{64}", value["identity"])
+        ):
+            return value
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return None  # Invalid or unreadable entries are misses, never clean scans.
+    return None
+
+
+def store(directory, key, result):
+    # Publish a complete entry atomically, including for concurrent readers.
+    with TemporaryDirectory(dir=directory) as temp:
+        path = Path(temp) / "entry"
+        path.write_text(
+            json.dumps({"result": result, "digest": digest([key, result])}), encoding="utf-8"
+        )
+        path.replace(directory / f"{key}.json")
+
+
+def analyze(args, exe, policy, path, prefix, checksum, budget, index):
+    try:
+        budget.seconds()
+        archive = bounded(path, 8 * MIB)
+        if hashlib.sha256(archive).hexdigest() != checksum:
+            return {"status": "checksum"}, False
+        output_path = args.reports / f"{index}.json" if args.reports else None
+        key = digest([policy, prefix, checksum])
+        if args.results:
+            hit = cached(args.results, key)
+            if hit is not None:
+                return hit, True
+        result = scan(exe, archive, prefix, budget, output_path)
+    except FileNotFoundError:
+        return {"status": "missing"}, False
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return {"status": "budget"}, False
+    except (
+        OSError,
+        ValueError,
+        EOFError,
+        zlib.error,
+        RecursionError,
+        OverflowError,
+        tarfile.TarError,
+        subprocess.CalledProcessError,
+        KeyError,
+    ):
+        return {"status": "failed"}, False
+    if args.results and result["status"] == "scanned":
+        store(args.results, key, result)
+    return result, False
+
+
 def run(args):
     budget = Budget(time.monotonic() + args.seconds)
     raw = bounded(args.lock, 4 * MIB)
@@ -200,9 +285,16 @@ def run(args):
         if version != "16.0.0":
             raise ValueError("refresh tool pin")
         targets.insert(0, (-1, 0, []))
+    lock_id = hashlib.sha256(raw).hexdigest()
+    policy = policy_id(binary)
+    selection = digest([lock_id, policy, args.depth, bool(args.ripgrep)])
+    start, failures = resume(args.resume, selection, len(targets))
+    hits = 0
+    if args.results:
+        args.results.mkdir(parents=True, exist_ok=True)
     if args.reports:
         args.reports.mkdir()
-    for i, level, parents in targets[: args.limit]:
+    for i, level, parents in targets[start : start + args.limit]:
         row = {"index": i, "depth": level, "parents": parents}
         results.append(row)
         if i == -1:
@@ -216,36 +308,25 @@ def run(args):
             prefix = f"{pkg['name']}-{pkg['version']}"
             path = args.cache / f"{prefix}.crate"
             checksum = pkg.get("checksum")
-        try:
-            budget.seconds()
-            archive = bounded(path, 8 * MIB)
-            if hashlib.sha256(archive).hexdigest() != checksum:
-                row.update(status="checksum")
-                continue
-            output_path = args.reports / f"{i}.json" if args.reports else None
-            row.update(scan(exe, archive, prefix, budget, output_path))
-        except FileNotFoundError:
-            row.update(status="missing")
-        except (TimeoutError, subprocess.TimeoutExpired):
-            row.update(status="budget")
+        result, hit = analyze(args, exe, policy, path, prefix, checksum, budget, i)
+        row.update(result)
+        hits += int(hit)
+        if result["status"] == "budget":
             break
-        except (
-            OSError,
-            ValueError,
-            EOFError,
-            zlib.error,
-            RecursionError,
-            OverflowError,
-            tarfile.TarError,
-            subprocess.CalledProcessError,
-            KeyError,
-        ):
-            row.update(status="failed")
+    end = start + len(results)
+    interrupted = bool(results and results[-1]["status"] == "budget")
+    # A partial target must be retried. Never emit a cursor that loops in place.
+    stop = end - int(interrupted)
+    failures += sum(row["status"] not in ("scanned", "budget") for row in results)
     return {
-        "lock": hashlib.sha256(raw).hexdigest(),
+        "lock": lock_id,
+        "start": start,
+        "failed": failures,
+        "cache_hits": hits,
+        "next": cursor(selection, stop, failures) if start < stop < len(targets) else None,
         "binary": binary,
         "targets": results,
-        "omitted": len(targets) - len(results),
+        "omitted": len(targets) - end,
     }
 
 
@@ -261,7 +342,12 @@ def main():
         type=Path,
         default=ROOT / "target/debug" / ("lintpile.exe" if os.name == "nt" else "lintpile"),
     )
-    parser.add_argument("--reports", type=Path, help="New directory for private raw JSON reports")
+    parser.add_argument("--resume", help="Continue with the previous JSON next token")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
+        "--results", type=Path, help="Trusted local directory for reusable summaries"
+    )
+    output.add_argument("--reports", type=Path, help="New directory for private raw JSON reports")
     parser.add_argument("--depth", type=int, default=1)
     parser.add_argument("--limit", type=int, default=64)
     parser.add_argument("--seconds", type=int, default=120)
@@ -274,10 +360,11 @@ def main():
     try:
         result = run(args)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
-        parser.exit(2, "Invalid upstream inputs, scanner or tool pin.\n")
+        parser.exit(2, "Invalid upstream inputs, continuation, scanner or tool pin.\n")
     print(json.dumps(result, sort_keys=True))
     if (
         not result["targets"]
+        or result["failed"]
         or result["omitted"]
         or any(row["status"] != "scanned" for row in result["targets"])
     ):
