@@ -22,7 +22,7 @@ use lintpile_engine::{Engine, RunOptions};
 use lintpile_output::render_report;
 use lintpile_telemetry::init_tracing;
 use lintpile_telemetry::Enforcement;
-use lintpile_vcs::{detect_provider, ChangeScope};
+use lintpile_vcs::detect_provider;
 
 /// Metadata describing an umbrella or standalone lintpile CLI binary.
 #[derive(Debug, Clone, Copy)]
@@ -251,6 +251,10 @@ struct SharedScopeArgs {
 struct CheckArgs {
     #[command(flatten)]
     scope: SharedScopeArgs,
+
+    /// Check local files opened in one pending Perforce changelist (number or default).
+    #[arg(long, value_name = "N|default", conflicts_with_all = ["changed", "staged", "since", "paths"])]
+    changelist: Option<String>,
 
     /// Output format (`human`, `agent`, `sarif`, `json`, `github`).
     #[arg(short, long)]
@@ -742,8 +746,8 @@ where
 
     let options = RunOptions {
         submission,
+        change_scope: args.scope.change_scope(args.changelist),
         paths: args.scope.paths,
-        change_scope: resolve_change_scope(args.scope.changed, args.scope.staged, args.scope.since),
         baseline,
         no_cache: args.no_cache,
         record_provenance: args.write_baseline.is_some(),
@@ -862,8 +866,8 @@ where
     let policy_root = policy.as_ref().map_or(&root, |view| &view.root);
     let options = RunOptions {
         submission,
+        change_scope: args.scope.change_scope(None),
         paths: args.scope.paths,
-        change_scope: resolve_change_scope(args.scope.changed, args.scope.staged, args.scope.since),
         baseline: cfg
             .workspace
             .baseline
@@ -986,14 +990,4 @@ fn load_base_config(
         .map_or_else(|| cwd.to_path_buf(), Utf8Path::to_path_buf);
     options.apply(cwd, &mut cfg)?;
     Ok((cfg, root))
-}
-
-fn resolve_change_scope(changed: bool, staged: bool, since: Option<String>) -> Option<ChangeScope> {
-    if changed {
-        Some(ChangeScope::WorkingTree)
-    } else if staged {
-        Some(ChangeScope::Staged)
-    } else {
-        since.map(ChangeScope::SinceRef)
-    }
 }

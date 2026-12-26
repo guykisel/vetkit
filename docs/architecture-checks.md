@@ -29,6 +29,18 @@ Coverage still depends on the checkout, filters and parser. Unreal public, priva
 
 For a [future change review](research/static-analysis.md#compare-two-snapshots), distinguish a newly added edge from an existing violation that moved lines. If the base lacks an intermediate manifest, report the gap before attributing the path to the change.
 
+### Generated manifests in a cycle
+
+Keep imported assembly definitions in discovery even if a generator owns them. For example, generated A references generated B, B references editable C, and C references A. To check C locally without running file rules or fixes on A and B, select C:
+
+```console
+lintpile check Assets/Runtime/Editable.asmdef --format json
+```
+
+The [three-member regression](../crates/lintpile-cli/tests/regression/staged.rs) counts one scanned file and reports the same cycle as the full check. A remains the primary location because the group is sorted by assembly name. Read **all** related locations: C comes after B. Group membership does not identify the edge to change. If generated output needs correction, change the generator or its inputs.
+
+Also run `lintpile check --staged` for a Git submission. A change to A alone can close the cycle. Staged checks use the index for all three manifests and can report file warnings on A because it is now selected. Do not drop generated changes or filter out findings by primary path alone. A workspace exclusion removes graph evidence, switching off a rule affects editable files too, and a baseline can hide the entire cycle. None of these controls identifies who owns the output.
+
 ## First three checks to build
 
 ### 1. Can the intended target stand alone?

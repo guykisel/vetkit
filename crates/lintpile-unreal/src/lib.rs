@@ -5,7 +5,7 @@
 //! - `BuildGraph` XML semantic DAG & `#Tag` validator (`roxmltree` + `petgraph`)
 //! - Unreal C++ GC, `UPROPERTY`/`TObjectPtr`, Incremental Cook & Shipping `check()` checks
 //! - Pure-Rust header-only `.uasset` / `.umap` static package & reference-cycle analyzer
-//! - Optional Blueprint Tick paths, cue providers, launch references and Enhanced Input contracts from versioned Unreal editor snapshots
+//! - Optional Blueprint Tick paths, cue providers, redirector chains, launch references and Enhanced Input contracts from versioned Unreal editor snapshots
 
 pub mod buildgraph;
 pub mod cpp;
@@ -13,6 +13,7 @@ mod cues;
 pub mod ini;
 mod input;
 mod launch;
+mod redirectors;
 pub mod uasset;
 mod widget;
 
@@ -56,6 +57,7 @@ enum SourceKind {
     Input,
     Launch,
     Cues,
+    Redirectors,
     Tick(widget::Owner),
     Xml,
     Cpp,
@@ -69,6 +71,8 @@ impl SourceKind {
             Some(Self::Launch)
         } else if path.ends_with(".unreal-cues.json") {
             Some(Self::Cues)
+        } else if path.ends_with(".unreal-redirectors.json") {
+            Some(Self::Redirectors)
         } else {
             widget::Owner::from_path(path).map(Self::Tick)
         }
@@ -92,7 +96,7 @@ impl SourceKind {
     fn enabled(self, cfg: &lintpile_core::UnrealLinterConfig) -> bool {
         match self {
             Self::Ini => cfg.check_ini,
-            Self::Input | Self::Launch | Self::Cues | Self::Tick(_) => true,
+            Self::Input | Self::Launch | Self::Cues | Self::Redirectors | Self::Tick(_) => true,
             Self::Xml => cfg.check_buildgraph,
             Self::Cpp => cfg.check_cpp_cook,
         }
@@ -224,6 +228,24 @@ impl Linter for UnrealLinter {
                 RuleCategory::Correctness,
                 Confidence::High,
                 &["unreal", "ini", "redirects"],
+            ),
+            rule_meta(
+                redirectors::INVALID,
+                "Valid Unreal redirector snapshot",
+                "Rejects inconsistent object identities or coverage in *.unreal-redirectors.json.",
+                Severity::Error,
+                RuleCategory::Correctness,
+                Confidence::High,
+                &["unreal", "redirector"],
+            ),
+            rule_meta(
+                redirectors::CHAIN,
+                "Check Asset Registry redirector chains",
+                "Checks cycles, null destinations, absent packages and terminal class disagreements.",
+                Severity::Warning,
+                RuleCategory::Correctness,
+                Confidence::High,
+                &["unreal", "redirector"],
             ),
             rule_meta(
                 cues::INVALID,
@@ -425,7 +447,7 @@ impl Linter for UnrealLinter {
             ),
             rule_meta(
                 RULE_UASSET_OBJECT_REDIRECTOR,
-                "Forbid unfixed ObjectRedirector assets",
+                "Review imports with ObjectRedirector class",
                 "Flags imports whose class is ObjectRedirector for review in the editor.",
                 Severity::Warning,
                 RuleCategory::Hygiene,
@@ -466,6 +488,9 @@ impl Linter for UnrealLinter {
         let cfg = &config.linters.unreal;
         if !cfg.enabled {
             return Vec::new();
+        }
+        if let Some(text) = SourceKind::Redirectors.text(ctx, cfg) {
+            return redirectors::check(ctx, text);
         }
         if let Some(text) = SourceKind::Cues.text(ctx, cfg) {
             return cues::check(ctx, text);

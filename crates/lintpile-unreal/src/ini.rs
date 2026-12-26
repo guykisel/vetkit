@@ -1,6 +1,6 @@
 //! Span-preserving Unreal Engine dialect `.ini` parser and static rules.
 //!
-//! Supports Unreal's array mutation prefixes (`+`, `-`, `.`, `!`), `;` / `#` comments,
+//! Supports Unreal's array mutation prefixes (`+`, `-`, `.`, `!`), `;` / `#` / `//` comments,
 //! `[Section]` headers, duplicate plain-key shadowing detection, dev/cheat `CVar` leakage
 //! checks in `Default*.ini` / `Shipping*.ini`, and syntax checks for known redirect settings.
 
@@ -104,7 +104,11 @@ fn parse_ini_line<'a>(
     parsed: &mut ParsedIni,
 ) {
     let trimmed = line.trim();
-    if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+    if trimmed.is_empty()
+        || trimmed.starts_with(';')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+    {
         return;
     }
 
@@ -524,6 +528,62 @@ mod tests {
             ctx.snippet(span),
             Some("+GameplayTagRedirects=(OldTagName=\"Bad\")")
         );
+    }
+
+    #[test]
+    fn full_line_comments_preserve_ordered_assignments_and_duplicate_evidence() {
+        for newline in ["\n", "\r\n"] {
+            let source = [
+                "\u{feff}// before the first section",
+                "  [Game] // settings",
+                "// note",
+                "// K=ignored",
+                "  // K=ignored again",
+                "; K=ignored",
+                "# K=ignored",
+                "K=\"https://example.org/é\"",
+                "\t// [Other]",
+                "K=last",
+            ]
+            .join(newline);
+            let parsed = parse_unreal_ini(&source);
+            assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+            let entries: Vec<_> = parsed
+                .entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.section.as_str(),
+                        e.key.as_str(),
+                        e.value.as_str(),
+                        &source[e.span.start..e.span.end],
+                    )
+                })
+                .collect();
+            assert_eq!(
+                entries,
+                [
+                    (
+                        "Game",
+                        "K",
+                        "\"https://example.org/é\"",
+                        "K=\"https://example.org/é\""
+                    ),
+                    ("Game", "K", "last", "K=last"),
+                ]
+            );
+            let path = "Config/DefaultEngine.ini";
+            let ctx = FileContext::from_bytes(path.into(), path.into(), source.as_bytes().to_vec());
+            let hits = check_ini_file(&ctx, &UnrealLinterConfig::default());
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].rule_id, RULE_INI_DUPLICATE_KEY);
+            assert_eq!(hits[0].location.span, Some(parsed.entries[1].span));
+            assert_eq!(hits[0].related.len(), 1);
+            assert_eq!(
+                hits[0].related[0].location.span,
+                Some(parsed.entries[0].span)
+            );
+        }
     }
 
     #[test]
