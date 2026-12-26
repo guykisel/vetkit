@@ -1,6 +1,19 @@
 use super::{fs, init_git, project, run, Value};
 
 #[test]
+fn pending_changelist_is_a_perforce_only_read_only_scope() {
+    let dir = project();
+    let root = dir.path();
+    for vcs in ["git", "none", "lore"] {
+        run(root, &["check", "--vcs", vcs, "--changelist", "default"], 2);
+    }
+    for other in ["--staged", "--changed", "--since=1", "test.py"] {
+        run(root, &["check", "--changelist", "4", other], 2);
+    }
+    run(root, &["fix", "--changelist", "4"], 2);
+}
+
+#[test]
 fn check_staged_reads_index_including_snippets() {
     let dir = project();
     let root = dir.path();
