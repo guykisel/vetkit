@@ -421,7 +421,7 @@ impl Linter for UnrealLinter {
             rule_meta(
                 RULE_CPP_CHECK_SIDE_EFFECT,
                 "Forbid mutating side effects inside check()",
-                "Flags assignments or `++`/`--` inside `check()`/`checkf()`/`checkSlow()`, which can skip evaluation depending on the build guards.",
+                "Flags assignments, `++`/`--` or direct `TQueue::Dequeue` mutations inside `check()`/`checkf()`/`checkSlow()`, which can skip evaluation depending on the build guards.",
                 Severity::Error,
                 RuleCategory::Correctness,
                 Confidence::High,

@@ -207,6 +207,10 @@ fn identifiers_reject_unsafe_paths_and_undeclared_consumer_shapes() {
         CFG.replace("bindings.toml", "*.toml"),
         CFG.replace("input.press", "input().press"),
         CFG.replace("player.py", "player.rs"),
+        CFG.replace("player.py", "player.PY"),
+        CFG.replace("player.py", "player"),
+        CFG.replace("player.py", "../player.js"),
+        CFG.replace("player.py", "*.js"),
         CFG.replace("field =", "fields ="),
     ] {
         fs::write(dir.path().join("lintpile.toml"), bad).unwrap();

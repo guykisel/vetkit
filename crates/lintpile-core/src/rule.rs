@@ -118,6 +118,30 @@ pub struct WorkspaceContext {
 }
 
 impl WorkspaceContext {
+    /// Read a complete UTF-8 graph input, never a truncated prefix. Ask for
+    /// one extra byte to detect growth since the summary was collected.
+    pub fn read_text(
+        &self,
+        file: &WorkspaceFileSummary,
+        config: &LintpileConfig,
+    ) -> Option<String> {
+        if file.is_binary
+            || file.metadata.is_symlink
+            || file.metadata.size > config.workspace.max_text_read_bytes
+            || file.metadata.size != file.size as u64
+        {
+            return None;
+        }
+        let bytes = self
+            .fs
+            .read_prefix(&file.rel_path, file.size.checked_add(1)?)
+            .ok()?;
+        if bytes.len() != file.size || bytes.contains(&0) {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }
+
     pub fn with_memory_fs(root: Utf8PathBuf, files: Vec<WorkspaceFileSummary>) -> Self {
         Self {
             root,
@@ -159,7 +183,7 @@ pub trait Linter: Send + Sync {
         Vec::new()
     }
 
-    /// Whether skipping the text of this selected path leaves source checks incomplete.
+    /// Whether skipping the text of this selected path or graph input leaves source checks incomplete.
     fn expects_source(&self, _path: &camino::Utf8Path, _config: &LintpileConfig) -> bool {
         false
     }
@@ -232,6 +256,82 @@ pub trait Linter: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_text_checks_size_before_reading_and_rejects_partial_input() {
+        use anyhow::Result;
+        use camino::Utf8Path;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct Probe(Mutex<Vec<usize>>);
+        impl ReadOnlyFs for Probe {
+            fn exists(&self, _: &Utf8Path) -> bool {
+                unreachable!()
+            }
+            fn metadata(&self, _: &Utf8Path) -> Result<FileMetadata> {
+                unreachable!()
+            }
+            fn read_dir(&self, _: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
+                unreachable!()
+            }
+            fn read_bytes(&self, _: &Utf8Path) -> Result<Vec<u8>> {
+                panic!("unbounded read")
+            }
+            fn read_prefix(&self, _: &Utf8Path, limit: usize) -> Result<Vec<u8>> {
+                self.0.lock().unwrap().push(limit);
+                Ok(b"{} ".iter().copied().take(limit).collect())
+            }
+        }
+        let probe = Arc::new(Probe::default());
+        let ctx = WorkspaceContext {
+            root: ".".into(),
+            files: vec![],
+            fs: probe.clone(),
+        };
+        let mut cfg = LintpileConfig::default();
+        cfg.workspace.max_text_read_bytes = 4;
+        let mut file = WorkspaceFileSummary {
+            abs_path: "A.asmdef".into(),
+            rel_path: "A.asmdef".into(),
+            size: 3,
+            metadata: FileMetadata {
+                size: 3,
+                ..Default::default()
+            },
+            is_binary: false,
+        };
+        // Even a syntactically complete JSON prefix must not count as the file.
+        for size in [5, 2, 4] {
+            file.size = size;
+            file.metadata.size = size as u64;
+            assert_eq!(ctx.read_text(&file, &cfg), None);
+        }
+        file.size = 3;
+        assert_eq!(ctx.read_text(&file, &cfg), None);
+        file.metadata.size = 3;
+        cfg.workspace.max_text_read_bytes = 3;
+        file.is_binary = true;
+        assert_eq!(ctx.read_text(&file, &cfg), None);
+        file.is_binary = false;
+        file.metadata.is_symlink = true;
+        assert_eq!(ctx.read_text(&file, &cfg), None);
+        file.metadata.is_symlink = false;
+        assert_eq!(ctx.read_text(&file, &cfg).as_deref(), Some("{} "));
+        assert_eq!(*probe.0.lock().unwrap(), [3, 5, 4]);
+        let mut mem = MemoryReadOnlyFs::new();
+        for (path, data) in [("nul", b"{}\0"), ("invalid", b"{}\xff")] {
+            mem.insert(path, data.to_vec(), file.metadata.clone());
+        }
+        let ctx = WorkspaceContext {
+            fs: Arc::new(mem),
+            ..ctx
+        };
+        for path in ["nul", "invalid", "missing"] {
+            file.rel_path = path.into();
+            assert_eq!(ctx.read_text(&file, &cfg), None);
+        }
+    }
 
     #[test]
     fn memory_context_tracks_size_in_bytes() {

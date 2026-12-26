@@ -71,6 +71,9 @@ fn arch_meta(
 impl Linter for ArchLinter {
     fn expects_source(&self, path: &camino::Utf8Path, config: &LintpileConfig) -> bool {
         let cfg = &config.linters.arch;
+        if cfg.enabled && self.is_workspace_manifest(path) && !ignored_assembly(path, config) {
+            return true;
+        }
         if build_trial::applies(path) {
             return cfg.enabled;
         }
@@ -220,6 +223,15 @@ impl Linter for ArchLinter {
 
         if cfg.check_circular_dependencies {
             check_dependency_cycles(&graph, &modules, &mut diags);
+        }
+        // Positive edges still stand, but ratios depend on the missing modules.
+        if ctx.files.iter().any(|f| {
+            !f.metadata.is_symlink
+                && f.metadata.size > config.workspace.max_text_read_bytes
+                && self.is_workspace_manifest(&f.rel_path)
+                && !ignored_assembly(&f.rel_path, config)
+        }) {
+            return diags;
         }
         if let Some(max_nccd) = cfg.max_nccd {
             check_lakos_nccd_budget(&graph, max_nccd, &mut diags);
@@ -599,44 +611,58 @@ fn load_workspace_module_deps(
     ctx: &WorkspaceContext,
     config: &LintpileConfig,
 ) -> BTreeMap<String, ModuleDepInfo> {
-    let unity = config.targets.iter().any(|(key, value)| {
-        key.eq_ignore_ascii_case("unity") && lintpile_core::version::unity_release(value).is_some()
-    });
-    let mut out = cargo::modules(ctx);
+    let mut out = cargo::modules(ctx, config);
     for file in &ctx.files {
-        if let Some((name, info)) = parse_module_manifest(ctx, &file.rel_path, unity) {
+        let path = &file.rel_path;
+        if path.file_name() == Some("Cargo.toml")
+            || !ArchLinter.is_workspace_manifest(path)
+            || ignored_assembly(path, config)
+        {
+            continue;
+        }
+        let Some(text) = ctx.read_text(file, config) else {
+            continue;
+        };
+        if let Some((name, info)) = parse_module_manifest(path, &text) {
             out.insert(name, info);
         }
     }
     out
 }
 
+fn ignored_assembly(path: &camino::Utf8Path, config: &LintpileConfig) -> bool {
+    let mut parts = path.iter();
+    path.extension() == Some("asmdef")
+        && matches!(parts.next(), Some("Assets" | "Packages"))
+        && parts.any(|part| part.ends_with('~'))
+        && config.targets.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("unity")
+                && lintpile_core::version::unity_release(value).is_some()
+        })
+}
+
 fn parse_module_manifest(
-    ctx: &WorkspaceContext,
     rel_path: &camino::Utf8Path,
-    unity: bool,
+    text: &str,
 ) -> Option<(String, ModuleDepInfo)> {
     let fname = rel_path.file_name()?;
     let mut locations = BTreeMap::new();
     let (name, deps) = if let Some(module) = fname.strip_suffix(".Build.cs") {
-        let text = String::from_utf8(ctx.fs.read_bytes(rel_path).ok()?).ok()?;
-        locations = build_cs::dependencies(&text, rel_path)?;
+        locations = build_cs::dependencies(text, rel_path)?;
         (module.to_owned(), locations.keys().cloned().collect())
     } else if fname.ends_with(".asmdef") {
-        // Unity ignores folders ending in `~` at import time. Keep discovery and
-        // file-level policy independent of assembly graph membership.
-        let mut parts = rel_path.iter();
-        if unity
-            && matches!(parts.next(), Some("Assets" | "Packages"))
-            && parts.any(|part| part.ends_with('~'))
-        {
-            return None;
-        }
-        parse_unity_asmdef(ctx, rel_path)?
-    } else if fname.ends_with(".uplugin") {
-        parse_unreal_uplugin(ctx, rel_path, fname)?
+        let parsed = serde_json::from_str::<UnityAsmdef>(text).ok()?;
+        (parsed.name, parsed.references.into_iter().collect())
     } else {
-        return None;
+        let plugin = fname.strip_suffix(".uplugin")?;
+        let parsed = serde_json::from_str::<UnrealPluginDescriptor>(text).ok()?;
+        let deps = parsed
+            .plugins
+            .into_iter()
+            .filter(|p| p.enabled)
+            .map(|p| p.name)
+            .collect();
+        (plugin.to_owned(), deps)
     };
     Some((
         name,
@@ -647,35 +673,6 @@ fn parse_module_manifest(
             inherited: BTreeMap::new(),
         },
     ))
-}
-
-fn parse_unity_asmdef(
-    ctx: &WorkspaceContext,
-    rel_path: &camino::Utf8Path,
-) -> Option<(String, BTreeSet<String>)> {
-    let bytes = ctx.fs.read_bytes(rel_path).ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let parsed = serde_json::from_str::<UnityAsmdef>(&text).ok()?;
-    let deps = parsed.references.into_iter().collect();
-    Some((parsed.name, deps))
-}
-
-fn parse_unreal_uplugin(
-    ctx: &WorkspaceContext,
-    rel_path: &camino::Utf8Path,
-    fname: &str,
-) -> Option<(String, BTreeSet<String>)> {
-    let bytes = ctx.fs.read_bytes(rel_path).ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let parsed = serde_json::from_str::<UnrealPluginDescriptor>(&text).ok()?;
-    let plugin_name = fname.strip_suffix(".uplugin")?.to_string();
-    let deps = parsed
-        .plugins
-        .into_iter()
-        .filter(|p| p.enabled)
-        .map(|p| p.name)
-        .collect();
-    Some((plugin_name, deps))
 }
 
 fn build_set(patterns: &[String]) -> Option<GlobSet> {
@@ -714,35 +711,111 @@ mod tests {
 
     use super::*;
 
+    fn workspace(inputs: impl IntoIterator<Item = (&'static str, Vec<u8>)>) -> WorkspaceContext {
+        let mut mem = MemoryReadOnlyFs::new();
+        let files = inputs
+            .into_iter()
+            .map(|(path, bytes)| {
+                let size = bytes.len();
+                let metadata = FileMetadata {
+                    size: size as u64,
+                    ..FileMetadata::default()
+                };
+                mem.insert(path, bytes, metadata.clone());
+                WorkspaceFileSummary {
+                    abs_path: path.into(),
+                    rel_path: path.into(),
+                    is_binary: false,
+                    size,
+                    metadata,
+                }
+            })
+            .collect();
+        WorkspaceContext {
+            root: ".".into(),
+            files,
+            fs: Arc::new(mem),
+        }
+    }
+
+    #[test]
+    fn every_graph_reader_requires_the_complete_manifest() {
+        let mut cfg = LintpileConfig::default();
+        for (path, text) in [
+            ("Cargo.toml", "[package]\nname='A'"),
+            ("A.uplugin", r#"{"Plugins":[]}"#),
+            ("A.asmdef", r#"{"name":"A"}"#),
+            ("A.Build.cs", "class A {}"),
+        ] {
+            let ws = workspace([(path, text.as_bytes().to_vec())]);
+            cfg.workspace.max_text_read_bytes = text.len() as u64;
+            assert!(
+                load_workspace_module_deps(&ws, &cfg).contains_key("A"),
+                "{path}"
+            );
+            cfg.workspace.max_text_read_bytes -= 1;
+            assert!(load_workspace_module_deps(&ws, &cfg).is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn partial_graph_preserves_cycles_but_not_graph_wide_ratios() {
+        let ws = workspace([
+            ("A.asmdef", br#"{"name":"A","references":["B"]}"#.to_vec()),
+            ("B.asmdef", br#"{"name":"B","references":["A"]}"#.to_vec()),
+            ("C.asmdef", br#"{"name":"C"}"#.to_vec()),
+            ("D.asmdef", br#"{"name":"D"}"#.to_vec()),
+            ("Assets/Tools~/E.asmdef", vec![b' '; 65]),
+        ]);
+        let mut cfg = LintpileConfig::default();
+        cfg.linters.arch.max_nccd = Some(0.0);
+        cfg.workspace.max_text_read_bytes = 64;
+        let ids = |cfg: &LintpileConfig| {
+            ArchLinter
+                .check_workspace(&ws, cfg)
+                .into_iter()
+                .map(|d| d.rule_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&cfg), [RULE_NO_CIRCULAR_DEPENDENCIES]);
+        cfg.targets.insert("unity".into(), "2022.3.1f1".into());
+        assert_eq!(
+            ids(&cfg),
+            [RULE_NO_CIRCULAR_DEPENDENCIES, RULE_HIGH_COUPLING_NCCD]
+        );
+        assert!(!ArchLinter.expects_source(&ws.files[4].rel_path, &cfg));
+    }
+
+    #[test]
+    fn skipped_inner_workspace_cannot_resolve_an_outer_alias() {
+        let ws = workspace([
+            (
+                "Cargo.toml",
+                b"[workspace.dependencies]\nlib={package='Outer'}".to_vec(),
+            ),
+            (
+                "game/Cargo.toml",
+                format!("[workspace.dependencies]\nlib={{package='Inner'}}{:80}", "").into_bytes(),
+            ),
+            (
+                "game/client/Cargo.toml",
+                b"[package]\nname='client'\n[dependencies]\nlib.workspace=true".to_vec(),
+            ),
+        ]);
+        let mut cfg = LintpileConfig::default();
+        assert!(cargo::modules(&ws, &cfg)["client"].deps.contains("Inner"));
+        cfg.workspace.max_text_read_bytes = 64;
+        assert!(cargo::modules(&ws, &cfg)["client"].deps.is_empty());
+    }
+
     #[test]
     fn detects_layer_boundary_violation_and_cycles() {
-        let mut mem = MemoryReadOnlyFs::new();
         let a_toml = b"[package]\nname = \"crate-a\"\n[dependencies]\ncrate-b = \"0.1\"\n".to_vec();
         let b_toml = b"[package]\nname = \"crate-b\"\n[dependencies]\ncrate-a = \"0.1\"\n".to_vec();
-        mem.insert("crates/a/Cargo.toml", a_toml, FileMetadata::default());
-        mem.insert("crates/b/Cargo.toml", b_toml, FileMetadata::default());
-
-        let ws = WorkspaceContext {
-            root: Utf8PathBuf::from("."),
-            files: vec![
-                WorkspaceFileSummary {
-                    abs_path: Utf8PathBuf::from("crates/a/Cargo.toml"),
-                    rel_path: Utf8PathBuf::from("crates/a/Cargo.toml"),
-                    is_binary: false,
-                    size: 64,
-                    metadata: FileMetadata::default(),
-                },
-                WorkspaceFileSummary {
-                    abs_path: Utf8PathBuf::from("crates/b/Cargo.toml"),
-                    rel_path: Utf8PathBuf::from("crates/b/Cargo.toml"),
-                    is_binary: false,
-                    size: 64,
-                    metadata: FileMetadata::default(),
-                },
-            ],
-            fs: Arc::new(mem),
-        };
-
+        let ws = workspace([
+            ("crates/a/Cargo.toml", a_toml),
+            ("crates/b/Cargo.toml", b_toml),
+        ]);
         let mut cfg = LintpileConfig::default();
         cfg.linters.arch.boundaries.push(DependencyBoundary {
             from: "crate-a".to_string(),
@@ -760,7 +833,6 @@ mod tests {
 
     #[test]
     fn parses_unreal_build_cs_and_unity_asmdef_boundaries() {
-        let mut mem = MemoryReadOnlyFs::new();
         let ue_cs = br#"
 public class MyGameRuntime : ModuleRules {
     public MyGameRuntime(ReadOnlyTargetRules Target) : base(Target) {
@@ -771,38 +843,10 @@ public class MyGameRuntime : ModuleRules {
         .to_vec();
         let unity_asm = br#"{ "name": "Game.Runtime", "references": ["Game.Editor"] }"#.to_vec();
 
-        mem.insert(
-            "Source/MyGameRuntime/MyGameRuntime.Build.cs",
-            ue_cs,
-            FileMetadata::default(),
-        );
-        mem.insert(
-            "Assets/Runtime/Game.Runtime.asmdef",
-            unity_asm,
-            FileMetadata::default(),
-        );
-
-        let ws = WorkspaceContext {
-            root: Utf8PathBuf::from("."),
-            files: vec![
-                WorkspaceFileSummary {
-                    abs_path: Utf8PathBuf::from("Source/MyGameRuntime/MyGameRuntime.Build.cs"),
-                    rel_path: Utf8PathBuf::from("Source/MyGameRuntime/MyGameRuntime.Build.cs"),
-                    is_binary: false,
-                    size: 150,
-                    metadata: FileMetadata::default(),
-                },
-                WorkspaceFileSummary {
-                    abs_path: Utf8PathBuf::from("Assets/Runtime/Game.Runtime.asmdef"),
-                    rel_path: Utf8PathBuf::from("Assets/Runtime/Game.Runtime.asmdef"),
-                    is_binary: false,
-                    size: 70,
-                    metadata: FileMetadata::default(),
-                },
-            ],
-            fs: Arc::new(mem),
-        };
-
+        let ws = workspace([
+            ("Source/MyGameRuntime/MyGameRuntime.Build.cs", ue_cs),
+            ("Assets/Runtime/Game.Runtime.asmdef", unity_asm),
+        ]);
         let mut cfg = LintpileConfig::default();
         cfg.linters.arch.boundaries.push(DependencyBoundary {
             from: "*Runtime*".into(),
