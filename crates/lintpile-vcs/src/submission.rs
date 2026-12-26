@@ -278,13 +278,23 @@ impl Submission {
         filter: &PathFilter,
         is_manifest: impl Fn(&Utf8Path) -> bool,
     ) -> Result<Snapshot> {
+        self.materialize_graphs(project, filter, [is_manifest])
+    }
+
+    /// Each predicate describes one independent graph. Only selected changes
+    /// (including deletions) trigger expansion, never copied companions.
+    pub fn materialize_graphs(
+        &self,
+        project: &Utf8Path,
+        filter: &PathFilter,
+        graphs: impl IntoIterator<Item = impl Fn(&Utf8Path) -> bool>,
+    ) -> Result<Snapshot> {
         let prefix = project
             .strip_prefix(&self.root)
             .context("project outside submission")?;
         let mut paths = Vec::new();
         let mut deleted = Vec::new();
         let mut replaced_symlinks = Vec::new();
-        let mut graph = false;
         for (path, change) in &self.changes {
             let Ok(rel) = path.strip_prefix(prefix) else {
                 continue;
@@ -292,7 +302,6 @@ impl Submission {
             if !filter.matches(rel) {
                 continue;
             }
-            graph |= is_manifest(rel);
             if *change == Change::Deleted {
                 deleted.push(rel.to_owned());
             } else {
@@ -303,11 +312,15 @@ impl Submission {
             }
         }
         let mut copy: BTreeSet<_> = paths.iter().map(Utf8PathBuf::as_path).collect();
-        if graph {
+        let active: Vec<_> = graphs
+            .into_iter()
+            .filter(|matches| paths.iter().chain(&deleted).any(|p| matches(p)))
+            .collect();
+        if !active.is_empty() {
             copy.extend(
                 self.inventory()
                     .filter_map(|p| p.strip_prefix(prefix).ok())
-                    .filter(|p| is_manifest(p) && filter.matches(p)),
+                    .filter(|p| active.iter().any(|matches| matches(p)) && filter.matches(p)),
             );
         }
         let mut view = self.extract(project, copy)?;
