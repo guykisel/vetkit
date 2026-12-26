@@ -2,7 +2,7 @@
 use ast_grep_core::{tree_sitter::StrDoc, Node};
 use ast_grep_language::SupportLang;
 use camino::Utf8Path;
-use lintpile_core::{LintpileConfig, Location, Span, WorkspaceContext, WorkspaceFileSummary};
+use lintpile_core::{Location, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn valid_name(s: &str, allow_dollar: bool) -> bool {
@@ -13,27 +13,6 @@ pub(super) fn valid_name(s: &str, allow_dollar: bool) -> bool {
                 || (allow_dollar && b == b'$')
                 || (i > 0 && b.is_ascii_digit())
         })
-}
-
-pub(super) fn read(
-    ctx: &WorkspaceContext,
-    file: &WorkspaceFileSummary,
-    cfg: &LintpileConfig,
-) -> Option<String> {
-    if file.is_binary
-        || file.metadata.is_symlink
-        || file.metadata.size > cfg.workspace.max_text_read_bytes
-    {
-        return None;
-    }
-    let bytes = ctx
-        .fs
-        .read_prefix(&file.rel_path, file.size.checked_add(1)?)
-        .ok()?;
-    if bytes.len() != file.size || bytes.contains(&0) {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
 }
 
 // Walk the parsed chain, not the source spelling: whitespace and comments
@@ -141,18 +120,54 @@ fn variants(key: &str, mut visit: impl FnMut(&str)) {
     }
 }
 
-pub(super) fn valid_path(path: &str, extensions: &[&str]) -> bool {
-    !path.contains([':', '\\', '*', '?', '[', ']'])
-        && !path.split('/').any(|p| matches!(p, "" | "." | ".."))
-        && Utf8Path::new(path)
-            .extension()
-            .is_some_and(|ext| extensions.contains(&ext))
+pub(super) fn literal_extension(path: &str) -> Option<&str> {
+    if path.contains([':', '\\', '*', '?', '[', ']'])
+        || path.split('/').any(|p| matches!(p, "" | "." | ".."))
+    {
+        return None;
+    }
+    Utf8Path::new(path).extension()
+}
+
+// Configured API calls intentionally support fewer languages than file detection.
+pub(super) fn script_language(path: &str) -> Option<SupportLang> {
+    match literal_extension(path)? {
+        "py" => Some(SupportLang::Python),
+        "js" => Some(SupportLang::JavaScript),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ast_grep_language::LanguageExt;
+
+    #[test]
+    fn configured_scripts_require_literal_paths_and_exact_extensions() {
+        assert_eq!(script_language("game/menu.py"), Some(SupportLang::Python));
+        assert_eq!(script_language("ui/menu.js"), Some(SupportLang::JavaScript));
+        for path in [
+            "menu.PY",
+            "menu.JS",
+            "menu.ts",
+            "menu.json",
+            "menu",
+            ".py",
+            "game/../menu.py",
+            "./menu.js",
+            "/menu.py",
+            "game//menu.js",
+            "C:menu.py",
+            r"game\menu.js",
+            "*.py",
+            "menu?.js",
+            "[ab].py",
+            "menu].js",
+        ] {
+            assert_eq!(script_language(path), None, "{path}");
+        }
+    }
 
     #[test]
     fn first_argument_keeps_token_and_content_byte_ranges() {

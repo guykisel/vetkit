@@ -27,7 +27,10 @@ struct Package {
     workspace: Option<String>,
 }
 
-pub(super) fn modules(ctx: &WorkspaceContext) -> BTreeMap<String, ModuleDepInfo> {
+pub(super) fn modules(
+    ctx: &WorkspaceContext,
+    config: &lintpile_core::LintpileConfig,
+) -> BTreeMap<String, ModuleDepInfo> {
     let mut roots = BTreeMap::new();
     let mut members = Vec::new();
     for file in &ctx.files {
@@ -35,11 +38,18 @@ pub(super) fn modules(ctx: &WorkspaceContext) -> BTreeMap<String, ModuleDepInfo>
         if path.file_name() != Some("Cargo.toml") {
             continue;
         }
-        let Some(manifest) =
-            ctx.fs.read_bytes(path).ok().and_then(|bytes| {
-                toml::from_str::<Manifest>(std::str::from_utf8(&bytes).ok()?).ok()
-            })
-        else {
+        let Some(text) = ctx.read_text(file, config) else {
+            // An unreadable manifest could be a nearer workspace root. Never
+            // resolve inherited dependencies through it to an outer workspace.
+            roots.insert(
+                path,
+                Workspace {
+                    dependencies: Dependencies::new(),
+                },
+            );
+            continue;
+        };
+        let Ok(manifest) = toml::from_str::<Manifest>(&text) else {
             continue;
         };
         if let Some(workspace) = manifest.workspace {

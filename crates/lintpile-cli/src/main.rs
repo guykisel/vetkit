@@ -30,18 +30,10 @@ fn main() -> ExitCode {
             linters.push(Box::new(lintpile_unreal::UnrealLinter::new()));
 
             #[cfg(feature = "yaml")]
-            if cfg.linters.yaml.enabled {
-                let smells =
-                    lintpile_smells::SmellsLinter::load_configured(root, &cfg.linters.yaml)?;
-                linters.push(Box::new(smells));
-                linters.push(Box::new(lintpile_smells::GodotLinter::new(cfg)));
-                linters.push(Box::new(lintpile_smells::StateKeysLinter::new(cfg)?));
-                linters.push(Box::new(lintpile_smells::IdentifierLinter::new(cfg)?));
-            }
+            linters.extend(lintpile_smells::configured_linters(root, cfg)?);
 
-            if !cfg.linters.identifiers.is_empty()
-                && (!cfg!(feature = "yaml") || !cfg.linters.yaml.enabled)
-            {
+            #[cfg(not(feature = "yaml"))]
+            if !cfg.linters.identifiers.is_empty() {
                 return Err(std::io::Error::other(
                     "linters.identifiers requires a build with the YAML linter enabled",
                 )

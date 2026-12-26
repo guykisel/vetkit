@@ -242,6 +242,24 @@ fn node_has_error(
         .any(|child| child.is_error() || child.is_missing())
 }
 
+/// Assemble the same enabled pack for the umbrella and standalone binaries.
+/// The app rejects explicit YAML options when no YAML linter is registered.
+pub fn configured_linters(root: &Utf8Path, cfg: &LintpileConfig) -> Result<Vec<Box<dyn Linter>>> {
+    if !cfg.linters.yaml.enabled {
+        anyhow::ensure!(
+            cfg.linters.identifiers.is_empty(),
+            "linters.identifiers requires a build with the YAML linter enabled"
+        );
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        Box::new(SmellsLinter::load_configured(root, &cfg.linters.yaml)?),
+        Box::new(GodotLinter::new(cfg)),
+        Box::new(StateKeysLinter::new(cfg)?),
+        Box::new(IdentifierLinter::new(cfg)?),
+    ])
+}
+
 /// Declarative structural rule engine powered by `ast-grep-core` + `ast-grep-config` + `tree-sitter`,
 /// plus polyglot structural smells (Cognitive Complexity, God Class, Complex Config, Stringly-Typed
 /// Branching, and Winnowing clone detection).

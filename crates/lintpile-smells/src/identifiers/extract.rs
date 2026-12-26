@@ -4,7 +4,7 @@ use camino::Utf8Path;
 use lintpile_core::{config::IdentifierField, Span};
 
 use crate::{
-    literal_ids::{first_argument, matches_api, FirstArgument},
+    literal_ids::{first_argument, matches_api, script_language, FirstArgument},
     node_has_error,
     schema_paths::object,
 };
@@ -74,12 +74,8 @@ fn toml(text: &str, source: &IdentifierField) -> Option<Values> {
     }
 }
 
-pub(super) fn calls(text: &str, path: &Utf8Path, function: &str) -> Option<Values> {
-    let lang = match path.extension()? {
-        "py" => SupportLang::Python,
-        "js" => SupportLang::JavaScript,
-        _ => return None,
-    };
+pub(super) fn calls(text: &str, path: &str, function: &str) -> Option<Values> {
+    let lang = script_language(path)?;
     let tree = lang.ast_grep(text);
     let root = tree.root();
     if node_has_error(&root) {
