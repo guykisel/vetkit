@@ -209,6 +209,84 @@ fn commit_fixture(git: &impl Fn(&[&str])) {
     ]);
 }
 
+#[cfg(feature = "arch")]
+#[test]
+fn generated_unity_cycle_keeps_the_editable_member_across_scopes() {
+    let dir = project();
+    let root = dir.path();
+    let git = init_git(root);
+    let output = "Assets/Generated/Output.asmdef";
+    let more = "Assets/Generated/More.asmdef";
+    let editable = "Assets/Runtime/Editable.asmdef";
+    fs::create_dir_all(root.join("Assets/Generated")).unwrap();
+    fs::create_dir_all(root.join("Assets/Runtime")).unwrap();
+    fs::write(
+        root.join("lintpile.toml"),
+        "[workspace]\nvcs='git'\n[targets]\nunity='6000.7.1'\n",
+    )
+    .unwrap();
+    let write = |path: &str, name: &str, references: &[&str]| {
+        let manifest = serde_json::json!({"name": name, "references": references});
+        // A file-level warning distinguishes selected output from graph context.
+        let padding = if path == output { "  " } else { "" };
+        fs::write(root.join(path), format!("{manifest}{padding}\n")).unwrap();
+    };
+    write(output, "A", &[]);
+    write(more, "B", &["C"]);
+    write(editable, "C", &["A"]);
+    git(&["add", "Assets", "lintpile.toml"]);
+    commit_fixture(&git);
+
+    let check = |scope: &[&str], exit| {
+        let mut args = vec!["check", "--no-cache", "--format", "json"];
+        args.extend_from_slice(scope);
+        let report: Value = serde_json::from_str(&run(root, &args, exit)).unwrap();
+        if !scope.is_empty() {
+            assert_eq!(report["metrics"]["files_scanned"], 1, "{scope:?}");
+        }
+        report["diagnostics"].as_array().unwrap().clone()
+    };
+    assert_eq!(check(&[editable], 0), Vec::<Value>::new());
+    write(output, "A", &["B"]);
+    git(&["add", output]);
+
+    let cycle = |scope: &[&str]| {
+        let mut hits = check(scope, 1);
+        if scope != [editable] {
+            let warning = hits
+                .iter()
+                .position(|d| d["rule_id"] == "files/no-trailing-whitespace")
+                .expect("selected generated output");
+            let location = &hits.remove(warning)["location"]["path"];
+            assert_eq!(location.as_str().unwrap().replace('\\', "/"), output);
+        }
+        assert_eq!(hits.len(), 1, "{scope:?}");
+        let mut hit = hits.pop().unwrap();
+        assert_eq!(hit["rule_id"], "arch/no-circular-dependencies");
+        assert_eq!(hit["related"].as_array().unwrap().len(), 2);
+        // The selected editable member can be the *last* related location.
+        for (pointer, expected) in [
+            ("/location/path", output),
+            ("/related/0/location/path", more),
+            ("/related/1/location/path", editable),
+        ] {
+            let path = hit.pointer_mut(pointer).unwrap();
+            assert_eq!(path.as_str().unwrap().replace('\\', "/"), expected);
+            *path = expected.into();
+        }
+        hit
+    };
+    let full = cycle(&[]);
+    assert!(full["fingerprint"].is_string());
+    assert_eq!(cycle(&[editable]), full);
+    assert_eq!(cycle(&["--changed"]), full);
+    // Clear both a selected and an unchanged edge on disk, not in the index.
+    write(output, "A", &[]);
+    write(editable, "C", &[]);
+    assert_eq!(check(&[editable], 0), Vec::<Value>::new());
+    assert_eq!(cycle(&["--staged"]), full);
+}
+
 fn png_findings(root: &std::path::Path) -> Vec<Value> {
     let report: Value =
         serde_json::from_str(&run(root, &["check", "--staged", "--format", "json"], 0))
