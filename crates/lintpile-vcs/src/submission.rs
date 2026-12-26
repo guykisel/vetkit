@@ -1,5 +1,8 @@
 //! Immutable proposed inputs. A local path listing alone cannot construct this type.
 mod attributes;
+mod paths;
+
+use paths::{PathMap, SubmissionPath};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
@@ -64,14 +67,14 @@ pub enum Change {
     Deleted,
 }
 
-type Inventory = BTreeMap<Utf8PathBuf, Blob>;
+type Inventory = PathMap<Blob>;
 
 #[derive(Debug)]
 pub struct Submission {
     root: Utf8PathBuf,
     pub base_id: String,
     pub proposed_id: String,
-    changes: BTreeMap<Utf8PathBuf, Change>,
+    changes: PathMap<Change>,
     files: Inventory,
     base_attributes: Inventory,
     replaced_symlinks: BTreeSet<Utf8PathBuf>,
@@ -91,7 +94,7 @@ pub(super) fn validate(path: &Utf8Path) -> Result<()> {
 
 fn identity(files: &Inventory) -> String {
     let mut hash = blake3::Hasher::new();
-    for (path, blob) in files {
+    for (path, blob) in files.iter() {
         hash.update(path.as_str().as_bytes()).update(&[0]);
         match blob {
             Blob::Git { mode, oid } => hash
@@ -108,28 +111,27 @@ fn identity(files: &Inventory) -> String {
 impl Submission {
     /// Compare two complete inventories supplied by a trusted exporter.
     pub fn from_manifests(root: &Utf8Path, base: Manifest, proposed: Manifest) -> Result<Self> {
-        let mut changes = BTreeMap::new();
-        for path in base.keys() {
-            validate(path)?;
-            if !proposed.contains_key(path) {
+        let mut changes = PathMap::new();
+        let mut previous = Inventory::new();
+        for (path, bytes) in base {
+            let path = SubmissionPath::try_from(path)?;
+            if !proposed.contains_key(path.path()) {
                 changes.insert(path.clone(), Change::Deleted);
             }
+            previous.insert(path, Blob::Bytes(bytes));
         }
-        for (path, bytes) in &proposed {
-            validate(path)?;
-            match base.get(path) {
-                Some(old) if old == bytes => continue,
+        let base_id = identity(&previous);
+        let mut files = Inventory::new();
+        for (path, bytes) in proposed {
+            let path = SubmissionPath::try_from(path)?;
+            let blob = Blob::Bytes(bytes);
+            match previous.get(path.path()) {
+                Some(old) if old == &blob => (),
                 Some(_) => changes.insert(path.clone(), Change::Modified),
                 None => changes.insert(path.clone(), Change::Added),
-            };
+            }
+            files.insert(path, blob);
         }
-        let inventory = |m: Manifest| {
-            m.into_iter()
-                .map(|(path, bytes)| (path, Blob::Bytes(bytes)))
-                .collect::<Inventory>()
-        };
-        let base_id = identity(&inventory(base));
-        let files = inventory(proposed);
         Ok(Self {
             root: root.to_owned(),
             base_id,
@@ -196,6 +198,7 @@ impl Submission {
             .args(["rev-parse", "--verify", "--quiet", "HEAD"])
             .output()?;
         let mut files = Inventory::new();
+        let mut base_attributes = Inventory::new();
         let mut args = vec![
             "diff",
             "--cached",
@@ -215,27 +218,26 @@ impl Submission {
                 let mut fields = header.split_whitespace();
                 let mode = fields.next().context("missing base mode")?.to_owned();
                 let oid = fields.nth(1).context("missing base object")?.to_owned();
-                validate(Utf8Path::new(path))?;
-                files.insert(path.into(), Blob::Git { mode, oid });
+                let path = SubmissionPath::try_from(Utf8PathBuf::from(path))?;
+                let blob = Blob::Git { mode, oid };
+                if path.path().file_name() == Some(".gitattributes") {
+                    base_attributes.insert(path.clone(), blob.clone());
+                }
+                files.insert(path, blob);
             }
         } else {
             ensure!(head.status.code() == Some(1), "cannot resolve Git HEAD");
             run_vcs_cmd("git", root, &["symbolic-ref", "HEAD"])?;
         }
         let base_id = identity(&files);
-        let base_attributes = files
-            .iter()
-            .filter(|(p, _)| p.file_name() == Some(".gitattributes"))
-            .map(|(p, b)| (p.clone(), b.clone()))
-            .collect();
         args.push("--");
         let raw = run_vcs_cmd("git", root, &args)?;
         let mut records = raw.split_terminator('\0');
-        let mut changes = BTreeMap::new();
+        let mut changes = PathMap::new();
         let mut replaced_symlinks = BTreeSet::new();
         while let Some(header) = records.next() {
             let path = Utf8PathBuf::from(records.next().context("missing staged path")?);
-            validate(&path)?;
+            let path = SubmissionPath::try_from(path)?;
             let mut fields = header.split_whitespace();
             let mode = fields.nth(1).context("missing staged mode")?.to_owned();
             let oid = fields.nth(1).context("missing staged object")?.to_owned();
@@ -243,7 +245,7 @@ impl Submission {
                 Some("D") => Change::Deleted,
                 Some("A") => Change::Added,
                 Some("M" | "T") => Change::Modified,
-                _ => anyhow::bail!("unmerged or unsupported staged path {path}"),
+                _ => anyhow::bail!("unmerged or unsupported staged path {}", path.path()),
             };
             if change == Change::Deleted {
                 files.remove(&path);
@@ -252,10 +254,10 @@ impl Submission {
                 // Compare the same path in the pinned base before replacing it.
                 if matches!(mode.as_str(), "100644" | "100755")
                     && files
-                        .get(&path)
+                        .get(path.path())
                         .is_some_and(|old| old.is_symlink_with_oid(&oid))
                 {
-                    replaced_symlinks.insert(path.clone());
+                    replaced_symlinks.insert(path.path().to_owned());
                 }
                 files.insert(path.clone(), Blob::Git { mode, oid });
             }
@@ -295,7 +297,7 @@ impl Submission {
         let mut paths = Vec::new();
         let mut deleted = Vec::new();
         let mut replaced_symlinks = Vec::new();
-        for (path, change) in &self.changes {
+        for (path, change) in self.changes.iter() {
             let Ok(rel) = path.strip_prefix(prefix) else {
                 continue;
             };

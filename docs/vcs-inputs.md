@@ -40,15 +40,18 @@ The rule targets `text` and implicit text from `eol` when `text` and the legacy 
 
 Lintpile asks `p4 -ztag fstat` for local paths and head actions from change N + 1 through head under the provider root in the current client view. View exclusions are outside the scan. Deletes and move sources are skipped. A missing mapped file, including a move destination, fails the scan even if other files are present. A valid range with no matching files succeeds. The files are read from the local workspace, so sync first if you need head content.
 
-The following scopes are design proposals. Lintpile has no dedicated changelist option yet.
+Use `lintpile check --changelist default` or `lintpile check --changelist 123` to check just one pending changelist. Use `--vcs perforce` if automatic detection chooses another provider. Do not combine this option with explicit paths, other VCS scopes or `fix`.
+
+For a number, Lintpile verifies that the exact change is pending in the active client before accepting an empty result. It filters [p4 fstat -Ro](https://help.perforce.com/helix-core/server-apps/cmdref/current/Content/CmdRef/p4_fstat.html) by change under the provider root in the client view. It skips deletes and move sources and requires every returned live path to exist. Workspace includes and excludes still apply. This selects **local files**, including edits after shelving. An empty selection does not verify a shelf, a final submit form or an atomic snapshot.
+
+The following scopes are design proposals.
 
 | Intended scope | Membership | Bytes and limitations |
 | --- | --- | --- |
-| Pending change in this client | [p4 opened -c](https://help.perforce.com/helix-core/server-apps/cmdref/current/Content/CmdRef/p4_opened.html) with a number or `default` | Resolve through [p4 where](https://help.perforce.com/helix-core/server-apps/cmdref/current/Content/CmdRef/p4_where.html) and read current local bytes. Edits after opening belong to this view. |
 | Shelf | [p4 describe -S](https://help.perforce.com/helix-core/server-apps/cmdref/current/Content/CmdRef/p4_describe.html) for the selected shelf | Read shelf content in isolation. Shelves can be replaced under the same number. Record the actual bytes used. |
 | Submission | [p4 files @=123](https://help.perforce.com/helix-core/server-apps/cmdref/current/Content/CmdRef/p4_files.html) selects files in that change. Verify submitted status since this selector also accepts shelves. | Read the selected depot revisions with [p4 print](https://help.perforce.com/helix-core/server-apps/cmdref/current/Content/CmdRef/p4_print.html). Record translation settings. |
 
-Start with pending changes in read-only checks. Distinguish depot, client and local paths. Check active client ownership and scope mappings to the project. Handle moves and deletes as graph changes without reading removed files. Report unmapped files, missing required bytes and command failures separately from a verified empty change. Never run edit, sync, unshelve or submit to inspect a change.
+Distinguish depot, client and local paths. Check active client ownership and scope mappings to the project. Handle moves and deletes as graph changes without reading removed files. Report unmapped files, missing required bytes and command failures separately from a verified empty change. Never run edit, sync, unshelve or submit to inspect a change.
 
 Test two simultaneous changes, default membership, spaces, exclusions, moves, deletes and a newer local edit after shelving. For shelves and submissions define a base revision for unchanged manifests before claiming workspace-wide coverage. Validate tagged output and path handling in a disposable client before shipping.
 

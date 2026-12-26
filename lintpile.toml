@@ -70,7 +70,9 @@ reason = "standalone linter crates must stay decoupled from the engine and other
 # Enforce pure rule crates: rules inspect FileContext / ReadOnlyFs instead of calling std::fs directly
 [[linters.arch.forbidden_imports]]
 name = "no-direct-fs-in-pure-rule-crates"
-files = ["crates/lintpile-files/src/**", "crates/lintpile-arch/src/**", "crates/lintpile-unreal/src/**"]
+files = ["crates/lintpile-files/src/**", "crates/lintpile-arch/src/**", "crates/lintpile-unreal/src/**", "crates/lintpile-smells/src/**"]
+# Only pack construction reads local rule definitions, never rule execution.
+exclude = ["crates/lintpile-smells/src/rule_sources.rs"]
 mode = "rust-path"
 patterns = ["std::fs"]
 message = "Pure linter crates must not call `std::fs` directly"
