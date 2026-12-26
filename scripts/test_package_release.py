@@ -158,7 +158,7 @@ class PackageTests(unittest.TestCase):
                         with zipfile.ZipFile(path, "a") as archive:
                             if duplicate:
                                 with self.assertWarns(UserWarning):
-                                    archive.writestr(name, b"copy")
+                                    archive.write(Path(kwargs["root_dir"]) / name, name)
                             else:
                                 archive.getinfo(name).external_attr = stat.S_IFLNK << 16
                                 archive.comment = b"rewrite central directory"
