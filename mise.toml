@@ -28,7 +28,7 @@ run = "cargo check --locked --workspace --all-targets"
 
 [tasks.test]
 description = "Run workspace unit, property, and snapshot tests with cargo-nextest"
-run = "cargo nextest run --locked --workspace"
+run = "cargo nextest run --locked --workspace --profile lintpile"
 
 [tasks.test-rules]
 description = "Run Semgrep-style inline ruleid/ok and .fixed fixture tests"
