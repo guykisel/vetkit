@@ -63,6 +63,8 @@ fn diagnostics_fixes_and_coverage_survive_cache_and_worker_changes() {
     let rust = ("main.rs", "files/final-newline");
     compare("initial", "b.py", &[a, b, rust], 0, 13);
     for (_, dir) in &projects {
+        // A narrower check must not evict main.rs: the next scan still expects two hits.
+        super::run(dir.path(), &["check", "--shadow", "a.py"], 0);
         fs::write(dir.path().join("b.py"), "print(12345)\n").unwrap();
     }
     compare("same-size edit", "b.py", &[a, rust], 2, 13);
