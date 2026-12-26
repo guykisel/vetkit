@@ -1,4 +1,5 @@
 mod build_cs;
+mod build_trial;
 mod cargo;
 mod rust_path;
 
@@ -73,6 +74,9 @@ impl Linter for ArchLinter {
         if cfg.enabled && self.is_workspace_manifest(path) && !ignored_assembly(path, config) {
             return true;
         }
+        if build_trial::applies(path) {
+            return cfg.enabled;
+        }
         if !cfg.enabled || cfg.forbidden_imports.is_empty() {
             return false;
         }
@@ -88,6 +92,22 @@ impl Linter for ArchLinter {
 
     fn rules(&self) -> Vec<RuleMetadata> {
         vec![
+            arch_meta(
+                build_trial::INVALID,
+                "Valid build reuse trial",
+                "Rejects incomplete or inconsistent evidence in `*.lintpile-build-trial.json`.",
+                Severity::Error,
+                Confidence::High,
+                &["build", "evidence"],
+            ),
+            arch_meta(
+                build_trial::STALE,
+                "Stale build output after a tool or profile change",
+                "Compares a recorded cache hit or skipped action with two clean builds of the changed input.",
+                Severity::Error,
+                Confidence::High,
+                &["build", "dependencies", "cache"],
+            ),
             arch_meta(
                 RULE_FORBIDDEN_DEPENDENCY,
                 "Enforce module/crate dependency boundaries",
@@ -133,13 +153,20 @@ impl Linter for ArchLinter {
 
     fn check_file(&self, ctx: &FileContext, config: &LintpileConfig) -> Vec<Diagnostic> {
         let cfg = &config.linters.arch;
-        if !cfg.enabled || ctx.is_binary || cfg.forbidden_imports.is_empty() {
+        if !cfg.enabled || ctx.is_binary {
             return Vec::new();
         }
         let Some(text) = ctx.text() else {
             return Vec::new();
         };
 
+        let mut diags = Vec::new();
+        if build_trial::applies(&ctx.rel_path) {
+            diags.extend(build_trial::check(ctx, text));
+        }
+        if cfg.forbidden_imports.is_empty() {
+            return diags;
+        }
         let norm_path = ctx.rel_path.as_str().replace('\\', "/");
         let matching_rules: Vec<_> = cfg
             .forbidden_imports
@@ -147,10 +174,8 @@ impl Linter for ArchLinter {
             .filter(|rule| applies(&norm_path, rule))
             .collect();
         if matching_rules.is_empty() {
-            return Vec::new();
+            return diags;
         }
-
-        let mut diags = Vec::new();
         // rule-source: arch/forbidden-import imports
         let (literal, paths): (Vec<_>, Vec<_>) = matching_rules
             .into_iter()

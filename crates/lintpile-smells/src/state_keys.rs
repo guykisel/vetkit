@@ -2,10 +2,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::literal_ids::{
-    candidates, first_argument, matches_api, valid_name, valid_path, FirstArgument,
+    candidates, first_argument, matches_api, script_language, valid_name, FirstArgument,
 };
 use anyhow::{ensure, Result};
-use ast_grep_language::{LanguageExt, SupportLang};
+use ast_grep_language::LanguageExt;
 use camino::{Utf8Path, Utf8PathBuf};
 use lintpile_core::{
     config::StateKeysConfig, Confidence, Diagnostic, FileContext, LineIndex, Linter,
@@ -41,7 +41,7 @@ impl StateKeysLinter {
                         seen.insert(Utf8Path::new(path)),
                         "linters.state_keys.{name}: duplicate source {path:?}"
                     );
-                    ensure!(valid_path(path, &["py", "js"]),
+                    ensure!(script_language(path).is_some(),
                         "linters.state_keys.{name}: expected a literal project-relative .py or .js source, got {path:?}");
                     sources.insert(Utf8PathBuf::from(path));
                 }
@@ -121,10 +121,8 @@ struct Facts {
 
 impl Facts {
     fn collect(&mut self, spec: &StateKeysConfig, path: &Utf8Path, text: &str) -> bool {
-        let lang = match path.extension() {
-            Some("py") => SupportLang::Python,
-            Some("js") => SupportLang::JavaScript,
-            _ => return false,
+        let Some(lang) = script_language(path.as_str()) else {
+            return false;
         };
         let tree = lang.ast_grep(text);
         let index = LineIndex::new(text);

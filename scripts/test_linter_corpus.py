@@ -35,9 +35,10 @@ class LinterCorpusTests(unittest.TestCase):
         self.assertEqual(rows[0]["probe_span"], {"start": 8, "end": 14})
         self.assertEqual(rows[0]["line"], 38)
         hit = {"rule_id": "smells/python-breakpoint", "location": {"span": rows[0]["probe_span"]}}
+        alias = {**hit, "rule_id": "smells/python-debugger-call"}
         shifted = {**hit, "location": {"span": {"start": 7, "end": 13}}}
-        result = lc.compare(rows, [shifted, hit, hit])
-        self.assertEqual(result["sites"][0]["observed"], hit)
+        result = lc.compare(rows, [shifted, alias, hit])
+        self.assertEqual(result["sites"][0]["observed"], alias)
         self.assertEqual(result["unmatched"], [shifted, hit])
 
     def test_workspace_and_implementation_are_not_fixtures(self):

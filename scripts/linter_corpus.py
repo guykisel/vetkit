@@ -130,7 +130,8 @@ def probe(binary, code, extension):
 
 def compare(rows, findings):
     # Consume one occurrence per annotated site. Keep shifted and duplicate hits visible.
-    remaining = [d for d in findings if d["rule_id"] == "smells/python-breakpoint"]
+    debugger_rules = {"smells/python-breakpoint", "smells/python-debugger-call"}
+    remaining = [d for d in findings if d["rule_id"] in debugger_rules]
     for site in rows:
         hit = next((d for d in remaining if d["location"].get("span") == site["probe_span"]), None)
         site["observed"] = hit

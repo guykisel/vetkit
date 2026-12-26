@@ -30,6 +30,13 @@ After configuration changes, run `mise run schema` and `mise run schema-check`. 
 
 ## Diagnostics and performance
 
+Development and test builds keep line tables for dependencies outside the workspace. This saves disk space while retaining source locations in backtraces. Workspace crates keep their normal debug settings. To inspect dependency variables, set the following in local `.cargo/config.toml` (Cargo configuration overrides the manifest):
+
+```toml
+[profile.dev.package."*"]
+debug = "full"
+```
+
 - **Structured diagnostics**: `lintpile check --no-cache --format agent` emits structured JSON (`lintpile.agent.v2`) with optional spans, source snippets, `fix.safety`, structured `hint.steps`, and `recommended_next_command`. Read findings, source coverage and enforcement separately. Use `--require-source` to block oversized, binary or invalid UTF-8 inputs at expected source paths.
 - **Inspect any rule**: `lintpile explain <rule_id> --format json`
 - **List all rules**: `lintpile rules --format json`

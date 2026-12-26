@@ -120,18 +120,54 @@ fn variants(key: &str, mut visit: impl FnMut(&str)) {
     }
 }
 
-pub(super) fn valid_path(path: &str, extensions: &[&str]) -> bool {
-    !path.contains([':', '\\', '*', '?', '[', ']'])
-        && !path.split('/').any(|p| matches!(p, "" | "." | ".."))
-        && Utf8Path::new(path)
-            .extension()
-            .is_some_and(|ext| extensions.contains(&ext))
+pub(super) fn literal_extension(path: &str) -> Option<&str> {
+    if path.contains([':', '\\', '*', '?', '[', ']'])
+        || path.split('/').any(|p| matches!(p, "" | "." | ".."))
+    {
+        return None;
+    }
+    Utf8Path::new(path).extension()
+}
+
+// Configured API calls intentionally support fewer languages than file detection.
+pub(super) fn script_language(path: &str) -> Option<SupportLang> {
+    match literal_extension(path)? {
+        "py" => Some(SupportLang::Python),
+        "js" => Some(SupportLang::JavaScript),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use ast_grep_language::LanguageExt;
+
+    #[test]
+    fn configured_scripts_require_literal_paths_and_exact_extensions() {
+        assert_eq!(script_language("game/menu.py"), Some(SupportLang::Python));
+        assert_eq!(script_language("ui/menu.js"), Some(SupportLang::JavaScript));
+        for path in [
+            "menu.PY",
+            "menu.JS",
+            "menu.ts",
+            "menu.json",
+            "menu",
+            ".py",
+            "game/../menu.py",
+            "./menu.js",
+            "/menu.py",
+            "game//menu.js",
+            "C:menu.py",
+            r"game\menu.js",
+            "*.py",
+            "menu?.js",
+            "[ab].py",
+            "menu].js",
+        ] {
+            assert_eq!(script_language(path), None, "{path}");
+        }
+    }
 
     #[test]
     fn first_argument_keeps_token_and_content_byte_ranges() {

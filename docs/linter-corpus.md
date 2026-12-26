@@ -24,10 +24,18 @@ Windows release at `ffec681`: Pylint selected 4,518/4,520 paths, 530 records (16
 
 ## 2. Compare an annotated behavior
 
-Question: which **calls** annotated by upstream debugger checks match `smells/python-breakpoint` at the exact byte span? Imports are not calls. The [adapter](../scripts/linter_corpus.py) verifies reviewed blob digests, uses Python's AST without evaluating code, and runs each logical module in isolation. It does not parse arbitrary Markdown. The pinned Ruff document uses Python 3.15 as its target; Pylint requires Python 3.11 or later. These are metadata, not a claim that the host parser or Lintpile emulates each runtime.
+Question: which **calls** annotated by upstream debugger checks match `smells/python-breakpoint` or `smells/python-debugger-call` at the exact byte span? Imports are not calls. The [adapter](../scripts/linter_corpus.py) verifies reviewed blob digests, uses Python's AST without evaluating code, and runs each logical module in isolation. It does not parse arbitrary Markdown. The pinned Ruff document uses Python 3.15 as its target; Pylint requires Python 3.11 or later. These are metadata, not a claim that the host parser or Lintpile emulates each runtime.
+
+Original direct-call baseline (`ffec681`):
 
 - [Pylint](https://github.com/pylint-dev/pylint/blob/efec6cf5d6ee23019d941037dbb4badfe042cb96/tests/functional/f/forgotten_debug_statement.py#L6-L10): keep the module intact. One of four annotated calls matched (line 6); the system hook, module member and local alias stayed quiet.
 - [Ruff](https://github.com/astral-sh/ruff/blob/c43b2afd786a3169a2dae50238f41932bfa81474/crates/ruff_linter/resources/mdtest/flake8-debugger/debugger.md): concatenate seven Python blocks in the first section and two in the second, preserving newlines and shared imports within each section per the [mdtest parser](https://github.com/astral-sh/ruff/blob/c43b2afd786a3169a2dae50238f41932bfa81474/crates/mdtest/src/parser.rs#L370-L380). Exclude TOML, prose and snapshots. Two of thirteen annotated positive calls matched (lines 13 and 99). The explicit quiet call at line 120 stayed quiet. Matching the second bare spelling doesn't prove the imported binding was resolved.
+
+With the [native debugger check](../crates/lintpile-smells/src/python_debugger.rs), replaying these same modules finds four of four Pylint calls and seven of thirteen Ruff positives. The quiet site stays quiet. Neither check reports imports alone. The remaining Ruff cases include third-party APIs and debugger setup outside this rule's scope.
+
+`smells/python-breakpoint` still owns bare `breakpoint()` calls. The built-in `smells/python-debugger-call` warning covers calls through `pdb.set_trace`, both `sys` breakpoint hooks, `builtins.breakpoint`, import aliases and one simple assignment such as `pause = breakpoint`. It reports the call, not the binding, and offers no edit. A hook can be intentionally replaced or disabled; a warning does not prove a runtime stop.
+
+The resolver uses the existing Python syntax tree. It accepts unconditional module or function imports and rejects conflicting names, including later writes in the same scope. Unclassified uses can hide valid hits. A parse error or wildcard import disables the new check for that file. It does not model dynamic patching, local modules shadowing the standard library, arbitrary control flow or Unicode identifier normalization. Use Ruff or Pylint for broader Python analysis.
 
 `groups` records the original one-based line and UTF-8 byte columns (end exclusive), `callee`, upstream `expected` label, zero-based half-open `probe_span`, and `observed` diagnostic or null. Diagnostic coordinates refer to the temporary module; use the site's original coordinates for review. Duplicates and shifted hits stay in `unmatched`. Inspect differences before proposing a rule. No population recall or precision follows from these selected sites.
 

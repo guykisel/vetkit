@@ -88,3 +88,34 @@ fn override_policy_explains_the_winner_and_rechecks_changed_layers() {
     fs::write(root.join("team/duplicate.yaml"), base).unwrap();
     rejected(root, &["check", "case.py"], "duplicate rule ID");
 }
+
+#[test]
+fn disabled_yaml_skips_optional_files_but_rejects_explicit_requests() {
+    let dir = project();
+    let root = dir.path();
+    let config = root.join("lintpile.toml");
+    let disabled = "[linters.yaml]\nenabled=false\nrule_dirs=['studio']\n";
+    fs::write(&config, disabled).unwrap();
+    fs::create_dir(root.join("studio")).unwrap();
+    let file = root.join("studio/test.yaml");
+    fs::write(&file, "id: [").unwrap();
+    fs::write(root.join("case.py"), "trace()\n").unwrap();
+    run(root, &["check", "case.py"], 0);
+    rejected(
+        root,
+        &["rules", "--rule-dir", "studio"],
+        "YAML linter enabled",
+    );
+    fs::write(
+        &config,
+        format!("{disabled}required_rule_dirs=['studio']\n"),
+    )
+    .unwrap();
+    rejected(root, &["rules"], "YAML linter enabled");
+    fs::write(&file, rule("demo", "trace()", "pass")).unwrap();
+    let policy = format!("{disabled}[rules]\n 'test/demo'='warning'\n");
+    fs::write(&config, &policy).unwrap();
+    rejected(root, &["rules", "--strict-rule-ids"], "test/demo");
+    fs::write(&config, policy.replace("false", "true")).unwrap();
+    assert!(run(root, &["rules", "--strict-rule-ids"], 0).contains("test/demo"));
+}

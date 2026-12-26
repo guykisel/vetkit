@@ -178,6 +178,8 @@ description = "Check standalone targets and a reduced umbrella CLI"
 run = [
   "cargo check --workspace --locked --all-targets --all-features",
   "cargo check --locked -p lintpile-cli --no-default-features --features files,arch",
+  "cargo test --locked -p lintpile-smells --features standalone --test standalone",
+  "cargo test --locked -p lintpile-cli --no-default-features --features files,arch --test reduced",
 ]
 
 [tasks.workflow]

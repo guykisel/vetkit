@@ -166,6 +166,8 @@ fn state_keys_reject_unsupported_inputs() {
         CONFIG.replace("quest.py", "*.py"),
         CONFIG.replace("quest.py", "../other.py"),
         CONFIG.replace("quest.py", "quest.txt"),
+        CONFIG.replace("quest.py", "quest.JS"),
+        CONFIG.replace("quest.py", "quest"),
         CONFIG.replace("set_flag", "obj..set_flag"),
         CONFIG.replace("set_flag", "obj[0].set_flag"),
         CONFIG.replace("set_flag", "obj().set_flag"),

@@ -14,6 +14,7 @@ pub use state_keys::StateKeysLinter;
 pub mod clones;
 mod patterns;
 mod placeholder;
+mod python_debugger;
 pub mod structural;
 mod utilities;
 use utilities::Utilities;
@@ -241,12 +242,31 @@ fn node_has_error(
         .any(|child| child.is_error() || child.is_missing())
 }
 
+/// Assemble the same enabled pack for the umbrella and standalone binaries.
+/// The app rejects explicit YAML options when no YAML linter is registered.
+pub fn configured_linters(root: &Utf8Path, cfg: &LintpileConfig) -> Result<Vec<Box<dyn Linter>>> {
+    if !cfg.linters.yaml.enabled {
+        anyhow::ensure!(
+            cfg.linters.identifiers.is_empty(),
+            "linters.identifiers requires a build with the YAML linter enabled"
+        );
+        return Ok(Vec::new());
+    }
+    Ok(vec![
+        Box::new(SmellsLinter::load_configured(root, &cfg.linters.yaml)?),
+        Box::new(GodotLinter::new(cfg)),
+        Box::new(StateKeysLinter::new(cfg)?),
+        Box::new(IdentifierLinter::new(cfg)?),
+    ])
+}
+
 /// Declarative structural rule engine powered by `ast-grep-core` + `ast-grep-config` + `tree-sitter`,
 /// plus polyglot structural smells (Cognitive Complexity, God Class, Complex Config, Stringly-Typed
 /// Branching, and Winnowing clone detection).
 pub struct SmellsLinter {
     rules: Vec<CompiledYamlRule>,
     source_hash: String,
+    builtins: bool,
 }
 
 fn yaml_paths(abs_dir: &Utf8Path) -> Result<Vec<std::path::PathBuf>> {
@@ -311,6 +331,7 @@ impl SmellsLinter {
         let mut by_id: BTreeMap<String, CompiledYamlRule> = BTreeMap::new();
 
         if config.use_builtins {
+            inputs.update(b"python-debugger-call:v1");
             for (name, content) in patterns::RULE_FILES
                 .iter()
                 .chain(lintpile_unreal_patterns::RULE_FILES)
@@ -387,6 +408,7 @@ impl SmellsLinter {
             check_overrides(&by_id, allowed)?;
         }
         Ok(Self {
+            builtins: config.use_builtins,
             source_hash: inputs.finalize().to_hex().to_string(),
             rules: by_id.into_values().collect(),
         })
@@ -404,6 +426,7 @@ impl SmellsLinter {
         let rules = parse_yaml_rule_file(yaml, &globals)?;
         Ok(Self {
             rules,
+            builtins: false,
             source_hash: inputs
                 .update(yaml.as_bytes())
                 .finalize()
@@ -607,6 +630,9 @@ impl Linter for SmellsLinter {
             docs_url: None,
         });
 
+        if self.builtins {
+            out.push(python_debugger::metadata());
+        }
         out.extend(structural::structural_rule_metadata());
         out.push(clones::clone_rule_metadata());
         out
@@ -680,7 +706,10 @@ impl SmellsLinter {
                 SupportLang::Json | SupportLang::Yaml | SupportLang::Html | SupportLang::Css
             );
 
-        if matching_rules.is_empty() && !run_cst_smells && !markers {
+        let debugger = self.builtins
+            && lang == SupportLang::Python
+            && (!use_prefilter || text.contains("breakpoint") || text.contains("set_trace"));
+        if matching_rules.is_empty() && !run_cst_smells && !markers && !debugger {
             return diagnostics;
         }
 
@@ -695,6 +724,9 @@ impl SmellsLinter {
         }
 
         let root = grep.root();
+        if debugger {
+            python_debugger::check(ctx, &root, &mut diagnostics);
+        }
         let comments = OnceCell::new();
         if markers {
             let spans = comments.get_or_init(|| collect_syntax_spans(root.clone(), false));
