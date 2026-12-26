@@ -199,24 +199,18 @@ impl Engine {
         };
 
         let linter_timings: Mutex<BTreeMap<String, Duration>> = Mutex::new(BTreeMap::new());
-        let use_cache =
-            !staged && config.workspace.cache && !options.no_cache && !options.apply_fixes;
         let cache_path =
             cache::DiskCache::cache_file_path(root, config.workspace.cache_dir.as_deref());
         files.retain(|(path, _)| path != &cache_path);
         debug!(count = files.len(), "discovered files to analyze");
-        let config_hash = cache::analysis_key(config, &self.linters);
-        let loaded_cache = if use_cache {
-            cache::DiskCache::load(&cache_path, &config_hash)
-        } else {
-            cache::DiskCache::empty(config_hash.clone())
-        };
         let scoped = !options.paths.is_empty() || options.change_scope.is_some();
-        let next_cache = Mutex::new(if scoped {
-            loaded_cache.clone()
-        } else {
-            cache::DiskCache::empty(config_hash)
-        });
+        let cache =
+            if !staged && config.workspace.cache && !options.no_cache && !options.apply_fixes {
+                cache::analysis_key(config, &self.linters)
+                    .map(|key| cache::AnalysisCache::open(&cache_path, key, scoped))
+            } else {
+                None
+            };
 
         let file_outputs: Vec<FileAnalysisOutput> = files
             .par_iter()
@@ -225,16 +219,14 @@ impl Engine {
                     abs_path,
                     rel_path,
                     config,
-                    use_cache,
-                    &loaded_cache,
-                    &next_cache,
+                    cache.as_ref(),
                     &linter_timings,
                 )
             })
             .collect::<Result<_>>()?;
 
-        if use_cache {
-            if let Ok(updated_cache) = next_cache.into_inner() {
+        if let Some(cache) = cache {
+            if let Ok(updated_cache) = cache.next.into_inner() {
                 updated_cache.save(&cache_path);
             }
         }
@@ -289,15 +281,12 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn analyze_single_file(
         &self,
         abs_path: &Utf8Path,
         rel_path: &Utf8Path,
         config: &LintpileConfig,
-        use_cache: bool,
-        loaded_cache: &cache::DiskCache,
-        next_cache: &Mutex<cache::DiskCache>,
+        cache: Option<&cache::AnalysisCache>,
         linter_timings: &Mutex<BTreeMap<String, Duration>>,
     ) -> Result<FileAnalysisOutput> {
         let _file_span = info_span!("lintpile::file", path = %rel_path).entered();
@@ -311,14 +300,13 @@ impl Engine {
         let byte_len = bytes.len();
         let content_hash = cache::DiskCache::file_fingerprint(&bytes, &metadata);
 
-        if use_cache {
+        if let Some(cache) = cache {
             if let Some(hit) = lookup_cache_hit(
                 abs_path,
                 rel_path,
                 &content_hash,
                 &metadata,
-                loaded_cache,
-                next_cache,
+                cache,
                 file_start,
             ) {
                 return Ok(hit);
@@ -353,8 +341,8 @@ impl Engine {
             size: byte_len,
             metadata,
         };
-        if use_cache {
-            if let Ok(mut guard) = next_cache.lock() {
+        if let Some(cache) = cache {
+            if let Ok(mut guard) = cache.next.lock() {
                 guard.insert(
                     rel_path,
                     content_hash.clone(),
@@ -499,11 +487,10 @@ fn lookup_cache_hit(
     rel_path: &Utf8Path,
     content_hash: &str,
     metadata: &FileMetadata,
-    loaded_cache: &cache::DiskCache,
-    next_cache: &Mutex<cache::DiskCache>,
+    cache: &cache::AnalysisCache,
     file_start: Instant,
 ) -> Option<FileAnalysisOutput> {
-    let cached = loaded_cache.get(rel_path, content_hash)?;
+    let cached = cache.loaded.get(rel_path, content_hash)?;
     let summary = WorkspaceFileSummary {
         abs_path: abs_path.to_path_buf(),
         rel_path: rel_path.to_path_buf(),
@@ -511,7 +498,7 @@ fn lookup_cache_hit(
         size: cached.size,
         metadata: metadata.clone(),
     };
-    if let Ok(mut guard) = next_cache.lock() {
+    if let Ok(mut guard) = cache.next.lock() {
         guard.insert(
             rel_path,
             content_hash.to_string(),
