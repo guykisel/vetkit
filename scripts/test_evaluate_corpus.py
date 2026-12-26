@@ -1,7 +1,6 @@
 """Offline regression controls for the pinned corpus evaluator."""
 
 import json
-import os
 import subprocess
 import unittest
 from collections import Counter
@@ -10,6 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import evaluate_corpus as ev
+from git_fixture import isolated_git
 
 
 def finding(path):
@@ -64,14 +64,7 @@ class SampleTests(unittest.TestCase):
         self.root = Path(temp.name) / "sample"
         self.output = Path(temp.name) / "out"
         self.root.mkdir()
-        # Don't let Git hook variables redirect the fixture into another index.
-        env = patch.dict(
-            os.environ,
-            {k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-            clear=True,
-        )
-        env.start()
-        self.addCleanup(env.stop)
+        self.enterContext(isolated_git())
         ev.git(self.root, "init", "--quiet")
         (self.root / "a").write_bytes(b"hello\n")
         (self.root / ".gitignore").write_bytes(b"a\n")
