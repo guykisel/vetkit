@@ -29,7 +29,7 @@ pub enum Enforcement {
     Shadow,
 }
 
-/// Mutually exclusive reasons selected source files lacked usable text.
+/// Mutually exclusive reasons source files lacked usable text. Over-limit counts include graph companions.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct SourceCoverage {
     pub over_limit: usize,

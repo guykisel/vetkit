@@ -1,7 +1,7 @@
 //! Exact membership in a project-declared closed catalog; hints are secondary.
 mod extract;
 
-use crate::literal_ids::{candidates, read, valid_name, valid_path};
+use crate::literal_ids::{candidates, literal_extension, script_language, valid_name};
 use anyhow::{ensure, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use lintpile_core::{
@@ -35,14 +35,14 @@ impl IdentifierLinter {
             for source in std::iter::once(&spec.catalog).chain(&spec.references) {
                 ensure!(
                     !source.field.is_empty() && source.records.as_ref().is_none_or(|key| !key.is_empty())
-                        && valid_path(&source.path, &["toml", "json"]),
+                        && matches!(literal_extension(&source.path), Some("toml" | "json")),
                     "linters.identifiers.{name}: expected a literal project-relative JSON or TOML file and field"
                 );
                 sources.insert(Utf8PathBuf::from(&source.path));
             }
             for call in &spec.calls {
                 ensure!(
-                    valid_path(&call.path, &["py", "js"])
+                    script_language(&call.path).is_some()
                         && call.function.split('.').all(|s| valid_name(s, true)),
                     "linters.identifiers.{name}: expected a project-relative .py or .js file and dotted or bare API name"
                 );
@@ -134,7 +134,7 @@ impl Inputs<'_> {
         parse: impl FnOnce(&str) -> Option<extract::Values>,
     ) -> Option<Vec<(String, Location)>> {
         let path = Utf8Path::new(source);
-        let text = read(self.ctx, self.files.get(path)?, self.cfg)?;
+        let text = self.ctx.read_text(self.files.get(path)?, self.cfg)?;
         // Parsers yield fields in source order. Walk each prefix once, even
         // when a minified JSON file puts thousands of IDs on a single line.
         let mut cursor = 0;
@@ -198,9 +198,7 @@ impl Inputs<'_> {
         let calls = spec.calls.iter().map(|s| {
             (
                 &s.path,
-                self.extract(&s.path, |text| {
-                    extract::calls(text, Utf8Path::new(&s.path), &s.function)
-                }),
+                self.extract(&s.path, |text| extract::calls(text, &s.path, &s.function)),
             )
         });
         for (path, result) in data.chain(calls) {
