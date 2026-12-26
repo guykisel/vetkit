@@ -1,0 +1,4 @@
+[profile.lintpile]
+# Allow slow Git integration tests to finish, but bound stalled test processes.
+slow-timeout = { period = "15s", terminate-after = 20 }
+final-status-level = "slow"

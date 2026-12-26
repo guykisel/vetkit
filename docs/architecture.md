@@ -64,7 +64,7 @@ The configuration directory is the project root. Without configuration use the c
 
 See [architecture checks for game projects](architecture-checks.md) for measured limitations, proposed policies and release evidence.
 
-[Core](../crates/lintpile-core/src/lib.rs) has no Lintpile dependencies. Native pack code reads only the supplied contexts. [YAML loading](../crates/lintpile-smells/src/lib.rs) reads rule definitions at construction. The [engine](../crates/lintpile-engine/src/lib.rs) owns file writes. An optional standalone binary may depend on the app. Check new edges in [workspace policy](../lintpile.toml) and inspect optional, renamed and target-specific dependencies manually.
+[Core](../crates/lintpile-core/src/lib.rs) has no Lintpile dependencies. Native pack code reads only the supplied contexts. The [YAML source adapter](../crates/lintpile-smells/src/rule_sources.rs) reads rule definitions at construction. It is the only smells source exempt from the repository’s `std::fs` path check. The [engine](../crates/lintpile-engine/src/lib.rs) owns file writes. An optional standalone binary may depend on the app. Check new edges in [workspace policy](../lintpile.toml) and inspect optional, renamed and target-specific dependencies manually.
 
 The [workspace policy](../lintpile.toml) forbids direct dependencies among the four native rule packs. The existing `lintpile-smells` dependency on the `lintpile-unreal-patterns` data package supplies YAML rules, not a shared utility layer. Don't extend this exception to share analysis. A helper used by several YAML rules can stay private to their runner. If another pack needs it, extract the common operation without pulling in rule registration or optional parsers for unrelated packs.
 

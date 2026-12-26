@@ -131,7 +131,19 @@ fn unreal_assertion_layout_survives_discovery_and_cache() {
         serde_json::json!({"line":3,"column":9})
     );
     assert_eq!(hits, check());
-    assert_eq!(fs::read(file).unwrap(), source.as_bytes());
+    assert_eq!(fs::read(&file).unwrap(), source.as_bytes());
+
+    let queue = "#include <Containers/Queue.h>\nvoid f(TQueue<int>& q, int& n) {\n    checkSlow(++n);\n    checkSlow(q.Dequeue(n));\n}\n";
+    fs::write(&file, queue).unwrap();
+    let hits = check();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[1]["rule_id"], "unreal/cpp-check-side-effect");
+    assert_ne!(hits[0]["fingerprint"], hits[1]["fingerprint"]);
+    let message = hits[1]["message"].as_str().unwrap();
+    assert!(message.contains("TQueue::Dequeue") && message.contains("DO_GUARD_SLOW"));
+    assert!(hits[1]["fix"].is_null());
+    assert_eq!(hits, check());
+    assert_eq!(fs::read(file).unwrap(), queue.as_bytes());
 }
 
 #[cfg(feature = "unreal")]
