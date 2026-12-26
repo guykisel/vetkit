@@ -493,6 +493,35 @@ mod tests {
     }
 
     #[test]
+    fn submission_paths_preserve_nested_entries_and_reject_invalid_inputs() -> Result<()> {
+        let root = Utf8Path::new("workspace");
+        let nested = Utf8Path::new("Game/Maps/World.umap");
+        let input = Manifest::from([
+            (nested.to_owned(), vec![0, 255, 10]),
+            ("Game/Config.ini".into(), vec![13, 10]),
+        ]);
+        let submission = Submission::from_manifests(root, Manifest::new(), input)?;
+        assert_eq!(
+            submission.proposed_id,
+            "9548d865e499647c51dc16c488cd6315c95b3d7b4f155ad978908ce84ca71574"
+        );
+        assert_eq!(
+            submission.inventory().collect::<Vec<_>>(),
+            [Utf8Path::new("Game/Config.ini"), nested]
+        );
+        let snapshot = submission.extract(root, [nested])?;
+        assert_eq!(std::fs::read(snapshot.root.join(nested))?, [0, 255, 10]);
+        for path in ["", "Game/../Map", "/absolute", "../outside"] {
+            let invalid = Manifest::from([(path.into(), vec![])]);
+            assert!(Submission::from_manifests(root, invalid.clone(), Manifest::new()).is_err());
+            assert!(Submission::from_manifests(root, Manifest::new(), invalid).is_err());
+            let err = submission.extract(root, [Utf8Path::new(path)]).unwrap_err();
+            assert_eq!(err.to_string(), format!("invalid submission path {path}"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn offline_inventory_tracks_both_sides_of_moves_and_empty_files() -> Result<()> {
         let root = Utf8Path::new("workspace");
         let base = Manifest::from([
