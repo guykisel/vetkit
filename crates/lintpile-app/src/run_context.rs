@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use lintpile_core::{Linter, LintpileConfig, VcsSetting};
 use lintpile_engine::Engine;
-use lintpile_vcs::detect_provider;
+use lintpile_vcs::{detect_provider, ChangeScope};
 
 fn proposed_policy(
     input: &lintpile_vcs::Submission,
@@ -108,4 +108,18 @@ where
         engine,
         submission: None,
     })
+}
+
+impl SharedScopeArgs {
+    pub(super) fn change_scope(&self, changelist: Option<String>) -> Option<ChangeScope> {
+        if let Some(cl) = changelist {
+            Some(ChangeScope::PendingChangelist(cl))
+        } else if self.changed {
+            Some(ChangeScope::WorkingTree)
+        } else if self.staged {
+            Some(ChangeScope::Staged)
+        } else {
+            self.since.clone().map(ChangeScope::SinceRef)
+        }
+    }
 }

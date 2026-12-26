@@ -51,11 +51,11 @@ mise exec -- cargo build --locked -p lintpile-cli
 mise exec -- python experiments/perforce_smoke.py
 ```
 
-The script uses a temporary database and client under target/p4-lab, a random loopback port and synthetic files. It verifies the server root before configuring the client, submits three changes, checks exit statuses and rule/path pairs, then stops the server. No service installation or existing depot is required. Run only on a trusted local machine.
+The script uses a temporary database and client outside the Git checkout, a random loopback port and synthetic files. It verifies the server root before configuring the client, submits three changes, checks exit statuses and rule/path pairs, then stops the server. No service installation or existing depot is required. Run only on a trusted local machine.
 
 Before the fix, the live server returned a client-syntax path like //fixture/new asset.py for opened, and Lintpile skipped it. Passing a bare number to files also missed a submitted addition. Both checks exited 0 despite the blocking breakpoint. The provider now requests local paths via [fstat](https://help.perforce.com/helix-core/server-apps/cmdref/current/Content/CmdRef/p4_fstat.html) with -Ro for open files and a revision range from the next numeric changelist through head for --since. Unexpected path records are rejected.
 
-The eight checks cover open adds and edits, staged scope, spaces in filenames, no open files, an empty submitted range, and single and multiple submitted changes. Both --changed and --staged inspect opened workspace files across pending changelists. Neither reads shelf bytes. --since selects submitted paths and lints current local bytes. Deleted or unsynced files without a local copy are skipped. This test does not establish completeness for sparse clients, streams, shelves or offline edits.
+The checks cover open adds and edits, staged scope, spaces in filenames, no open files, an empty submitted range, and single and multiple submitted changes. Both --changed and --staged inspect opened workspace files across pending changelists. Neither reads shelf bytes. --since selects submitted paths and lints current local bytes. `--changelist` tests concurrent default and numbered changes, local edits after shelving, additions, exclusions, moves, deletes, empty results and foreign, submitted or unknown numbers. For `--since` and `--changelist`, deletes are skipped but a missing mapped live file is an error. This test does not establish completeness for sparse clients, streams, shelves or offline edits.
 
 ## Proposed fast path
 

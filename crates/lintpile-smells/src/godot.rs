@@ -81,22 +81,7 @@ impl Linter for GodotLinter {
         {
             return Vec::new();
         }
-        let read = |f: &WorkspaceFileSummary| {
-            if f.is_binary
-                || f.metadata.is_symlink
-                || f.metadata.size > cfg.workspace.max_text_read_bytes
-            {
-                return None;
-            }
-            let bytes = ctx
-                .fs
-                .read_prefix(&f.rel_path, f.size.checked_add(1)?)
-                .ok()?;
-            if bytes.contains(&0) || bytes.len() != f.size {
-                return None;
-            }
-            String::from_utf8(bytes).ok()
-        };
+        let read = |f: &WorkspaceFileSummary| ctx.read_text(f, cfg);
         if files
             .get(Utf8Path::new("project.godot"))
             .and_then(|f| read(f))

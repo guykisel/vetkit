@@ -3,8 +3,10 @@ pub mod cache;
 mod fix_files;
 mod provenance;
 pub mod rule_tests;
+mod scope;
+mod workspace;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,8 +15,8 @@ use anyhow::{ensure, Context, Result};
 use camino::{Utf8Path, Utf8PathBuf};
 use ignore::WalkBuilder;
 use lintpile_core::{
-    Baseline, Diagnostic, FileContext, FileMetadata, Linter, LintpileConfig, OsReadOnlyFs,
-    PathFilter, RuleMetadata, SuppressionIndex, WorkspaceContext, WorkspaceFileSummary,
+    Baseline, Diagnostic, FileContext, FileMetadata, Linter, LintpileConfig, PathFilter,
+    RuleMetadata, SuppressionIndex, WorkspaceFileSummary,
 };
 use lintpile_telemetry::{FileTiming, RunMetrics, SourceCoverage};
 use lintpile_vcs::{ChangeScope, VcsProvider};
@@ -30,7 +32,7 @@ use crate::cache::TextState;
 pub struct RunOptions {
     /// Explicit paths (files or directories) to analyze; empty means workspace root.
     pub paths: Vec<Utf8PathBuf>,
-    /// Optional VCS change scope (`--changed`, `--staged`, `--since`).
+    /// Optional VCS change scope (`--changed`, `--staged`, `--since`, `--changelist`).
     pub change_scope: Option<ChangeScope>,
     /// Pin the same exact submission used to resolve the staged policy.
     pub submission: Option<Arc<lintpile_vcs::Submission>>,
@@ -151,21 +153,8 @@ impl Engine {
         let run_start = Instant::now();
         let mut metrics = RunMetrics::new_now();
 
+        options.validate_scope()?;
         let staged = matches!(options.change_scope, Some(ChangeScope::Staged));
-        if options.change_scope.is_some() {
-            ensure!(
-                options.paths.is_empty(),
-                "use either explicit paths or a VCS scope"
-            );
-        }
-        ensure!(
-            !staged || !options.apply_fixes,
-            "staged files are read-only, use check --staged"
-        );
-        ensure!(
-            staged || options.submission.is_none(),
-            "submissions require staged scope"
-        );
         let mut staged_diagnostics = Vec::new();
         let snapshot = if staged
             && (options.submission.is_some()
@@ -199,24 +188,18 @@ impl Engine {
         };
 
         let linter_timings: Mutex<BTreeMap<String, Duration>> = Mutex::new(BTreeMap::new());
-        let use_cache =
-            !staged && config.workspace.cache && !options.no_cache && !options.apply_fixes;
         let cache_path =
             cache::DiskCache::cache_file_path(root, config.workspace.cache_dir.as_deref());
         files.retain(|(path, _)| path != &cache_path);
         debug!(count = files.len(), "discovered files to analyze");
-        let config_hash = cache::analysis_key(config, &self.linters);
-        let loaded_cache = if use_cache {
-            cache::DiskCache::load(&cache_path, &config_hash)
-        } else {
-            cache::DiskCache::empty(config_hash.clone())
-        };
         let scoped = !options.paths.is_empty() || options.change_scope.is_some();
-        let next_cache = Mutex::new(if scoped {
-            loaded_cache.clone()
-        } else {
-            cache::DiskCache::empty(config_hash)
-        });
+        let cache =
+            if !staged && config.workspace.cache && !options.no_cache && !options.apply_fixes {
+                cache::analysis_key(config, &self.linters)
+                    .map(|key| cache::AnalysisCache::open(&cache_path, key, scoped))
+            } else {
+                None
+            };
 
         let file_outputs: Vec<FileAnalysisOutput> = files
             .par_iter()
@@ -225,16 +208,14 @@ impl Engine {
                     abs_path,
                     rel_path,
                     config,
-                    use_cache,
-                    &loaded_cache,
-                    &next_cache,
+                    cache.as_ref(),
                     &linter_timings,
                 )
             })
             .collect::<Result<_>>()?;
 
-        if use_cache {
-            if let Ok(updated_cache) = next_cache.into_inner() {
+        if let Some(cache) = cache {
+            if let Ok(updated_cache) = cache.next.into_inner() {
                 updated_cache.save(&cache_path);
             }
         }
@@ -252,7 +233,7 @@ impl Engine {
             aggregate_file_outputs(file_outputs, options.apply_fixes, &mut metrics);
 
         all_diagnostics.extend(staged_diagnostics);
-        self.run_workspace_checks(
+        metrics.source_coverage.over_limit += self.run_workspace_checks(
             root,
             ws_summaries,
             scoped.then(|| {
@@ -280,7 +261,7 @@ impl Engine {
         finalize_metrics(&all_diagnostics, linter_timings, run_start, &mut metrics);
 
         Ok(RunResult {
-            provenance,
+            provenance: provenance.filter(|_| !metrics.source_coverage.incomplete()),
             snapshot,
             diagnostics: all_diagnostics,
             metrics,
@@ -289,15 +270,12 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn analyze_single_file(
         &self,
         abs_path: &Utf8Path,
         rel_path: &Utf8Path,
         config: &LintpileConfig,
-        use_cache: bool,
-        loaded_cache: &cache::DiskCache,
-        next_cache: &Mutex<cache::DiskCache>,
+        cache: Option<&cache::AnalysisCache>,
         linter_timings: &Mutex<BTreeMap<String, Duration>>,
     ) -> Result<FileAnalysisOutput> {
         let _file_span = info_span!("lintpile::file", path = %rel_path).entered();
@@ -311,14 +289,13 @@ impl Engine {
         let byte_len = bytes.len();
         let content_hash = cache::DiskCache::file_fingerprint(&bytes, &metadata);
 
-        if use_cache {
+        if let Some(cache) = cache {
             if let Some(hit) = lookup_cache_hit(
                 abs_path,
                 rel_path,
                 &content_hash,
                 &metadata,
-                loaded_cache,
-                next_cache,
+                cache,
                 file_start,
             ) {
                 return Ok(hit);
@@ -353,8 +330,8 @@ impl Engine {
             size: byte_len,
             metadata,
         };
-        if use_cache {
-            if let Ok(mut guard) = next_cache.lock() {
+        if let Some(cache) = cache {
+            if let Ok(mut guard) = cache.next.lock() {
                 guard.insert(
                     rel_path,
                     content_hash.clone(),
@@ -445,42 +422,6 @@ impl Engine {
         }
         Ok(filter_diagnostics(diagnostics, config, None).0)
     }
-
-    fn run_workspace_checks(
-        &self,
-        root: &Utf8Path,
-        ws_summaries: Vec<WorkspaceFileSummary>,
-        scoped_deletions: Option<&[Utf8PathBuf]>,
-        config: &LintpileConfig,
-        linter_timings: &Mutex<BTreeMap<String, Duration>>,
-        all_diagnostics: &mut Vec<Diagnostic>,
-    ) -> Result<()> {
-        let _ws_span = info_span!("lintpile::workspace").entered();
-        let ws_ctx = WorkspaceContext {
-            root: root.to_path_buf(),
-            files: ws_summaries,
-            fs: Arc::new(OsReadOnlyFs::new(root.to_path_buf())),
-        };
-        for linter in &self.linters {
-            let _lspan = info_span!("lintpile::workspace_linter", linter = linter.name()).entered();
-            let t0 = Instant::now();
-            let ws_diags = if let Some(deleted) = scoped_deletions {
-                scoped_graph_checks(&ws_ctx, config, linter.as_ref(), deleted)?
-            } else {
-                linter.check_workspace(&ws_ctx, config)
-            };
-            if let Ok(mut guard) = linter_timings.lock() {
-                *guard.entry(linter.name().to_string()).or_default() += t0.elapsed();
-            }
-            for mut diag in ws_diags {
-                if let Some(sev) = config.effective_severity(&diag.rule_id, diag.severity) {
-                    diag.severity = sev;
-                    all_diagnostics.push(diag);
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 fn read_file_guarded(
@@ -499,11 +440,10 @@ fn lookup_cache_hit(
     rel_path: &Utf8Path,
     content_hash: &str,
     metadata: &FileMetadata,
-    loaded_cache: &cache::DiskCache,
-    next_cache: &Mutex<cache::DiskCache>,
+    cache: &cache::AnalysisCache,
     file_start: Instant,
 ) -> Option<FileAnalysisOutput> {
-    let cached = loaded_cache.get(rel_path, content_hash)?;
+    let cached = cache.loaded.get(rel_path, content_hash)?;
     let summary = WorkspaceFileSummary {
         abs_path: abs_path.to_path_buf(),
         rel_path: rel_path.to_path_buf(),
@@ -511,7 +451,7 @@ fn lookup_cache_hit(
         size: cached.size,
         metadata: metadata.clone(),
     };
-    if let Ok(mut guard) = next_cache.lock() {
+    if let Ok(mut guard) = cache.next.lock() {
         guard.insert(
             rel_path,
             content_hash.to_string(),
@@ -670,64 +610,6 @@ struct FileAnalysisOutput {
     has_applicable_fix: bool,
     cache_hit: bool,
     text_state: TextState,
-}
-
-/// Keep graph inputs separate from files counted, cached or offered to the fixer.
-fn scoped_graph_checks(
-    ctx: &WorkspaceContext,
-    config: &LintpileConfig,
-    linter: &dyn Linter,
-    deleted: &[Utf8PathBuf],
-) -> Result<Vec<Diagnostic>> {
-    if !ctx
-        .files
-        .iter()
-        .any(|file| linter.is_workspace_manifest(&file.rel_path))
-        && !deleted
-            .iter()
-            .any(|path| linter.is_workspace_manifest(path))
-    {
-        return Ok(linter.check_workspace(ctx, config));
-    }
-    let selected: BTreeSet<_> = ctx
-        .files
-        .iter()
-        .map(|file| file.rel_path.as_path())
-        .chain(deleted.iter().map(Utf8PathBuf::as_path))
-        .collect();
-    let filter = PathFilter::compile(&config.workspace.include, &config.workspace.exclude)?;
-    let mut paths = Vec::new();
-    discover_walk_target(&ctx.root, &ctx.root, &filter, &mut paths)?;
-    let mut files = ctx.files.clone();
-    for (abs_path, rel_path) in paths {
-        if !linter.is_workspace_manifest(&rel_path) || selected.contains(rel_path.as_path()) {
-            continue;
-        }
-        let metadata = FileMetadata::from_path(&abs_path)?;
-        files.push(WorkspaceFileSummary {
-            abs_path,
-            rel_path,
-            size: usize::try_from(metadata.size)?,
-            metadata,
-            is_binary: false,
-        });
-    }
-    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    let graph = WorkspaceContext {
-        root: ctx.root.clone(),
-        files,
-        fs: Arc::clone(&ctx.fs),
-    };
-    let mut diagnostics = linter.check_workspace(&graph, config);
-    diagnostics.retain(|diag| {
-        diag.location.path == "."
-            || selected.contains(diag.location.path.as_path())
-            || diag
-                .related
-                .iter()
-                .any(|r| selected.contains(r.location.path.as_path()))
-    });
-    Ok(diagnostics)
 }
 
 fn discover_files(
