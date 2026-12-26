@@ -15,7 +15,7 @@ Test the boundary with synthetic instructions and terminal escapes in a title, c
 
 ## Start with a question
 
-Write down the decision, today's behavior and one observation that would change your mind. Search [prior art](prior-art-and-best-practices.md), [research](research-landscape-and-theory.md), [decisions](decisions.md), the [roadmap](roadmap.md), issues and recent changes by outcome. Extend the record that already asks the question. Link the parent finding and identify what is new.
+Start with the [research vocabulary](research/vocabulary.md) to connect a symptom to existing investigations and counterexamples. Write down the decision, today's behavior and one observation that would change your mind. Search [prior art](prior-art-and-best-practices.md), [research](research-landscape-and-theory.md), [decisions](decisions.md), the [roadmap](roadmap.md), issues and recent changes by outcome. Extend the record that already asks the question. Link the parent finding and identify what is new.
 
 ## Recheck earlier results
 
