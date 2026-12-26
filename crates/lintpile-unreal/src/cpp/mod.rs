@@ -6,6 +6,7 @@
 //! - Supports studio-fork macro aliases via `UnrealAliasesConfig`.
 
 mod generated;
+mod queue;
 mod reflection;
 
 use lintpile_core::{
@@ -262,7 +263,12 @@ fn recovered_lambda_call(error: tree_sitter::Node<'_>) -> bool {
 }
 
 // rule-source: unreal/cpp-check-side-effect tree
-fn assertion(ctx: &FileContext, text: &str, node: tree_sitter::Node<'_>) -> Option<Diagnostic> {
+fn assertion(
+    ctx: &FileContext,
+    text: &str,
+    node: tree_sitter::Node<'_>,
+    queues: &queue::Queues<'_>,
+) -> Option<Diagnostic> {
     let function = node.child_by_field_name("function")?;
     if function.kind() != "identifier" {
         return None;
@@ -279,9 +285,22 @@ fn assertion(ctx: &FileContext, text: &str, node: tree_sitter::Node<'_>) -> Opti
     {
         return None;
     }
-    let site = mutation(argument(args, 0)?, text)?;
-    Some(Diagnostic::new(RULE_CPP_CHECK_SIDE_EFFECT, LINTER_NAME, Severity::Error,
-        format!("Mutation in `{name}` may not execute when {guard} is disabled"), location(ctx,site))
+    let condition = argument(args, 0)?;
+    let diagnostic = if let Some(site) = mutation(condition, text) {
+        Diagnostic::new(
+            RULE_CPP_CHECK_SIDE_EFFECT,
+            LINTER_NAME,
+            Severity::Error,
+            format!("Mutation in `{name}` may not execute when {guard} is disabled"),
+            location(ctx, site),
+        )
+    } else {
+        let call = queues.dequeue(node, condition, text)?;
+        Diagnostic::new(RULE_CPP_CHECK_SIDE_EFFECT, LINTER_NAME, Severity::Error,
+            format!("`TQueue::Dequeue` in `{name}` may skip removing the item and writing the output when {guard} is disabled"), location(ctx,call))
+            .with_context_fingerprint(&text[call.byte_range()])
+    };
+    Some(diagnostic
         .with_category(RuleCategory::Correctness).with_confidence(Confidence::High)
         .with_hint(Hint::new("Move required mutations outside the assertion so they run in all build configurations.")))
 }
@@ -320,9 +339,14 @@ fn check_syntax(
     if !loaders && !assertions && !containers {
         return;
     }
+    let queues = if assertions {
+        queue::Queues::collect(tree.root_node(), text)
+    } else {
+        queue::Queues::default()
+    };
     for node in nodes(tree.root_node()) {
         if assertions && node.kind() == "call_expression" {
-            diagnostics.extend(assertion(ctx, text, node));
+            diagnostics.extend(assertion(ctx, text, node, &queues));
         }
         if containers && matches!(node.kind(), "declaration" | "field_declaration") {
             diagnostics.extend(container(ctx, text, node));
@@ -531,6 +555,77 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn dequeue_requires_the_queue_binding_and_the_guarded_condition() {
+        let source = r#"#include "Containers/Queue.h"
+void Consume(TQueue<int>& Pending, Other& Fake, int Next) {
+    check(Pending.Dequeue(Next));
+    checkSlow((Pending.Dequeue(/* out */ Next)));
+    checkf(
+        Pending.Dequeue(Next), TEXT("expected item"));
+    check(Pending.IsEmpty());
+    check(Pending.Peek(Next));
+    check(Fake.Dequeue(Next));
+    check(Unknown.Dequeue(Next));
+    check(Pending.Dequeue());
+    check(Pending.Dequeue(Next, Next));
+    checkf(true, TEXT("%d"), Pending.Dequeue(Next));
+    check(sizeof(Pending.Dequeue(Next)));
+    check(noexcept(Pending.Dequeue(Next)));
+    verify(Pending.Dequeue(Next));
+    bool ok = Pending.Dequeue(Next); check(ok);
+    { Other Pending; check(Pending.Dequeue(Next)); }
+    check([](Other& Pending){ return Pending.Dequeue(Next); });
+    check(Local.Dequeue(Next));
+    ::TQueue<int> Local;
+    Local.Enqueue(1);
+    check(Local.Dequeue(Next));
+}
+void Different(Other& Pending, int Next) { check(Pending.Dequeue(Next)); }
+"#;
+        assert_eq!(
+            syntax_hits(source),
+            [
+                "Pending.Dequeue(Next)",
+                "Pending.Dequeue(/* out */ Next)",
+                "Pending.Dequeue(Next)",
+                "Local.Dequeue(Next)"
+            ]
+            .map(|s| (RULE_CPP_CHECK_SIDE_EFFECT.into(), s.into()))
+        );
+    }
+
+    #[test]
+    fn queue_lookalikes_do_not_prove_a_consuming_call() {
+        let header = "#include <Containers/Queue.h>\n";
+        let body = "void F(TQueue<int>& q, int n) { check(q.Dequeue(n)); }";
+        let direct = format!("{header}{body}");
+        assert_eq!(
+            syntax_hits(&direct),
+            [(RULE_CPP_CHECK_SIDE_EFFECT.into(), "q.Dequeue(n)".into())]
+        );
+        for code in [
+            body.into(),
+            format!("{body}\n{header}"),
+            format!("#if ENABLED\n{header}#endif\n{body}"),
+            direct.replace("TQueue", "Other::TQueue"),
+            direct.replace("TQueue", "const TQueue"),
+            format!("{header}template<> class TQueue<int> {{}};\n{body}"),
+            format!("{header}using fake::TQueue;\n{body}"),
+            direct.replace("TQueue<int>&", "auto&"),
+            direct.replace("q.Dequeue", "self.q.Dequeue"),
+            direct.replace("q.Dequeue", "q->Dequeue"),
+            format!("{header}namespace Other {{ {body} }}"),
+            format!("{header}#define TQueue Stub\n{body}"),
+            format!("{header}#define Dequeue Read\n{body}"),
+            format!("{header}#define check(x) use(x)\n{body}"),
+            format!("{header}template<class T> using TQueue = Other<T>;\n{body}"),
+            format!("{direct}\nvoid broken(;"),
+        ] {
+            assert!(syntax_hits(&code).is_empty(), "{code}");
+        }
     }
 
     #[test]

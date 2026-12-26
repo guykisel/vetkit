@@ -203,3 +203,76 @@ fn long_dependency_paths_do_not_hide_included_python_sources() {
     assert_eq!(fs::read(root.join(excluded)).unwrap(), source);
     dir.close().unwrap();
 }
+
+#[cfg(feature = "arch")]
+#[test]
+fn graph_only_manifest_budget_tracks_the_selected_snapshot() {
+    let dir = project();
+    let root = dir.path();
+    let git = super::init_git(root);
+    let config =
+        "[workspace]\nmax_text_read_bytes=64\ninclude=['*.asmdef']\n[linters.arch]\nenabled=true\n";
+    fs::write(root.join("lintpile.toml"), config).unwrap();
+    let a = root.join("A.asmdef");
+    let b = root.join("B.asmdef");
+    let edge = "{\"name\":\"B\",\"references\":[\"A\"]}\n";
+    fs::write(&a, "{\"name\":\"A\"}\n").unwrap();
+    fs::write(&b, format!("{edge:>65}")).unwrap();
+    git(&["add", "."]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    fs::write(&a, "{\"name\":\"A\",\"references\":[\"B\"]}\n").unwrap();
+    git(&["add", "A.asmdef"]);
+    let report = |args: &[&str], code| {
+        let mut cmd = vec!["check", "--format", "agent"];
+        cmd.extend_from_slice(args);
+        serde_json::from_str::<Value>(&run(root, &cmd, code)).unwrap()
+    };
+    let incomplete = |out: Value, files| {
+        assert_eq!(out["summary"]["status"], "incomplete", "{out}");
+        assert_eq!(out["summary"]["source_coverage"]["over_limit"], 1);
+        assert_eq!(out["summary"]["files_scanned"], files);
+        assert_eq!(out["findings"], serde_json::json!([]));
+    };
+    incomplete(report(&[], 0), 2);
+    incomplete(report(&["A.asmdef"], 0), 1);
+    incomplete(report(&["A.asmdef", "--require-source"], 1), 1);
+    incomplete(report(&["B.asmdef", "--require-source"], 1), 1);
+    let baseline = root.join("approved.json");
+    fs::write(&baseline, "original").unwrap();
+    run(
+        root,
+        &["check", "A.asmdef", "--write-baseline", "approved.json"],
+        2,
+    );
+    assert_eq!(fs::read(&baseline).unwrap(), b"original");
+    fs::write(&b, format!("{edge:>64}")).unwrap();
+    let exact = report(&["A.asmdef", "--require-source"], 1);
+    assert_eq!(exact["summary"]["status"], "violations");
+    assert_eq!(
+        exact["findings"][0]["rule_id"],
+        "arch/no-circular-dependencies"
+    );
+    fs::write(&b, "{\"name\":\"B\"}\n").unwrap();
+    assert_eq!(report(&["A.asmdef"], 0)["summary"]["status"], "clean");
+    incomplete(report(&["--staged", "--require-source"], 1), 1);
+    fs::write(&b, format!("{edge:>65}")).unwrap();
+    fs::write(
+        root.join("lintpile.toml"),
+        config.replace("enabled=true", "enabled=false"),
+    )
+    .unwrap();
+    assert_eq!(
+        report(&["A.asmdef", "--require-source"], 0)["summary"]["status"],
+        "clean"
+    );
+}
