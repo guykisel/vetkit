@@ -168,9 +168,11 @@ impl Engine {
                 owned = vcs.submission()?;
                 &owned
             };
-            let view = submission.materialize(root, &filter, |path| {
-                self.linters.iter().any(|l| l.is_workspace_manifest(path))
-            })?;
+            let graphs = self
+                .linters
+                .iter()
+                .map(|linter| move |path: &Utf8Path| linter.needs_workspace_manifest(path, config));
+            let view = submission.materialize_graphs(root, &filter, graphs)?;
             staged_diagnostics = self.staged_checks(submission, root, &filter, &view, config)?;
             Some(view)
         } else {

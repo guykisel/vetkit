@@ -64,10 +64,10 @@ fn scoped_graph_checks(
     if !ctx
         .files
         .iter()
-        .any(|file| linter.is_workspace_manifest(&file.rel_path))
+        .any(|file| linter.needs_workspace_manifest(&file.rel_path, config))
         && !deleted
             .iter()
-            .any(|path| linter.is_workspace_manifest(path))
+            .any(|path| linter.needs_workspace_manifest(path, config))
     {
         return Ok(linter.check_workspace(ctx, config));
     }
@@ -82,7 +82,9 @@ fn scoped_graph_checks(
     discover_walk_target(&ctx.root, &ctx.root, &filter, &mut paths)?;
     let mut files = ctx.files.clone();
     for (abs_path, rel_path) in paths {
-        if !linter.is_workspace_manifest(&rel_path) || selected.contains(rel_path.as_path()) {
+        if !linter.needs_workspace_manifest(&rel_path, config)
+            || selected.contains(rel_path.as_path())
+        {
             continue;
         }
         let metadata = FileMetadata::from_path(&abs_path)?;
