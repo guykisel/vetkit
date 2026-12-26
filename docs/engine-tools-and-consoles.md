@@ -4,7 +4,7 @@ Research, 2026-12-23. Source inspection and public documentation only. No engine
 
 ## Unreal tools beyond UnrealAssetStringify
 
-For optional UE 5.9 editor exports and offline checks, see [Gameplay Cue providers](unreal-cues.md), [launch references](unreal-launch.md), [Enhanced Input](unreal-input.md) and [Blueprint Tick paths](unreal-widget.md).
+For optional UE 5.9 editor exports and offline checks, see [redirector chains](unreal-redirectors.md), [Gameplay Cue providers](unreal-cues.md), [launch references](unreal-launch.md), [Enhanced Input](unreal-input.md) and [Blueprint Tick paths](unreal-widget.md).
 
 Use the smallest artifact that answers the question. For a dependency check, start with registry evidence. For an object property, inspect that package. For a shipping size budget, measure staged content. The links below point to the Unreal 5.9 development snapshot inspected during this review. Discover tool availability per fork and revision.
 

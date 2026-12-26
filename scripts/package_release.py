@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -142,6 +143,30 @@ def publish(archive, sidecars, dist):
         rollback.pop_all()
 
 
+def verify_payload(members, base, binary):
+    # This contract must not be derived from the staging directory. Keep duplicates visible.
+    files = (
+        binary,
+        "LICENSE-MIT",
+        "LICENSE-APACHE",
+        "README.md",
+        "lintpile.config.schema.json",
+        "lintpile.example.toml",
+        "THIRD-PARTY-NOTICES.txt",
+    )
+    expected = [(base, stat.S_IFDIR)] + [(f"{base}/{name}", stat.S_IFREG) for name in files]
+    if sorted(members) != sorted(expected):
+        raise ValueError("Release payload does not match the approved files and directory")
+
+
+def zip_members(archive):
+    for entry in archive.infolist():
+        kind = stat.S_IFMT(entry.external_attr >> 16)
+        if entry.is_dir() != (kind == stat.S_IFDIR) or entry.orig_filename != entry.filename:
+            raise ValueError("Invalid ZIP payload entry")
+        yield entry.filename.removesuffix("/"), kind
+
+
 def package(tag, dist):
     version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"][
         "version"
@@ -192,9 +217,15 @@ def package(tag, dist):
         test = Path(tmp) / "smoke"
         if archive.endswith(".zip"):
             with zipfile.ZipFile(archive) as z:
+                verify_payload(zip_members(z), base, binary)
                 z.extractall(test)
         else:
             with tarfile.open(archive) as tar:
+                members = (
+                    (m.name, stat.S_IFDIR if m.isdir() else stat.S_IFREG if m.isfile() else 0)
+                    for m in tar
+                )
+                verify_payload(members, base, binary)
                 tar.extractall(test, filter="data")
         work = test / base
         exe = work / binary
