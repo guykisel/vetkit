@@ -6,6 +6,7 @@ mod godot;
 mod identifiers;
 mod literal_ids;
 pub use identifiers::IdentifierLinter;
+mod rule_sources;
 mod scan;
 mod schema_paths;
 mod state_keys;
@@ -21,7 +22,6 @@ use utilities::Utilities;
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::fs;
 
 use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result};
@@ -30,12 +30,10 @@ use ast_grep_core::Language;
 use ast_grep_language::{LanguageExt, SupportLang};
 use camino::{Utf8Path, Utf8PathBuf};
 use lintpile_core::{
-    collect_files_recursive, targets_satisfy, Confidence, Diagnostic, FileContext, FixSafety, Hint,
-    Linter, LintpileConfig, PathFilter, RuleCategory, RuleMetadata, Severity, Span,
-    WorkspaceContext, YamlLinterConfig,
+    targets_satisfy, Confidence, Diagnostic, FileContext, FixSafety, Hint, Linter, LintpileConfig,
+    PathFilter, RuleCategory, RuleMetadata, Severity, Span, WorkspaceContext, YamlLinterConfig,
 };
 use serde::Deserialize;
-use tracing::debug;
 
 pub const LINTER_NAME: &str = "yaml";
 pub const RULE_AI_PLACEHOLDER_COMMENT: &str = "smells/ai-placeholder-comment";
@@ -269,26 +267,6 @@ pub struct SmellsLinter {
     builtins: bool,
 }
 
-fn yaml_paths(abs_dir: &Utf8Path) -> Result<Vec<std::path::PathBuf>> {
-    let mut yaml_files = Vec::new();
-    let is_yaml = |path: &std::path::Path| {
-        path.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
-    };
-    if abs_dir.is_file() {
-        anyhow::ensure!(
-            is_yaml(abs_dir.as_std_path()),
-            "expected YAML file: {abs_dir}"
-        );
-        yaml_files.push(abs_dir.as_std_path().to_owned());
-    } else {
-        collect_files_recursive(abs_dir.as_std_path(), &is_yaml, &mut yaml_files)?;
-    }
-    yaml_files.sort();
-    Ok(yaml_files)
-}
-
 fn check_overrides(rules: &BTreeMap<String, CompiledYamlRule>, allowed: &[String]) -> Result<()> {
     for (id, rule) in rules {
         anyhow::ensure!(
@@ -358,21 +336,9 @@ impl SmellsLinter {
                 root.join(dir)
             };
             let required = config.required_rule_dirs.contains(dir);
-            anyhow::ensure!(
-                !required || abs_dir.is_dir(),
-                "missing required YAML rule directory '{dir}'"
-            );
-            if !required && !abs_dir.exists() {
-                debug!(dir = %abs_dir, "YAML rule directory does not exist; skipping");
-                continue;
-            }
-            let yaml_files = yaml_paths(&abs_dir)?;
-
             let mut local_ids = std::collections::BTreeSet::new();
-            for file_path in yaml_files {
-                let raw = fs::read_to_string(&file_path).with_context(|| {
-                    format!("failed to read YAML rule file `{}`", file_path.display())
-                })?;
+            for file_path in rule_sources::paths(&abs_dir, dir, required)? {
+                let raw = rule_sources::read(&file_path)?;
                 inputs.update(blake3::hash(raw.as_bytes()).as_bytes());
                 let loaded = parse_yaml_rule_file(&raw, &globals).with_context(|| {
                     format!("failed to parse YAML rule file `{}`", file_path.display())

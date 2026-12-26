@@ -150,6 +150,21 @@ The stub queue never calls its argument, but constructing the closure evaluates 
 
 When applying this technique elsewhere, pin the executable as well as the rules. Vary the input while holding the rule fixed to find missed behavior. Then change a rule in a disposable copy to see whether fixtures protect it. Removing a traversal boundary can *add* a finding, so check negative assertions too. Review a surviving change before preserving the original behavior: it might remove a false alarm.
 
+### Consuming queue calls inside checks
+
+In an Unreal C++ target, compare these statements in the outer block of a free function after `#include "Containers/Queue.h"`, with `TQueue<int>& Pending` and `int& Next` parameters:
+
+```cpp
+check(Pending.Dequeue(Next));            // consumes only if the condition runs
+bool ok = Pending.Dequeue(Next);         // runs independently of check
+check(ok);
+verify(Pending.Dequeue(Next));           // evaluates even with checks off
+```
+
+The first call alone should produce `unreal/cpp-check-side-effect` on `Pending.Dequeue(Next)`. Change the receiver declaration to `Other& Pending` or the method to `Peek`: neither establishes removal. The rule uses the header spelling and explicit local or parameter type in the same function body. It skips nested scopes, indirect receivers, local macro definitions and parser recovery. It does not resolve include paths or compile a build configuration.
+
+To validate the mechanism without the engine, use a one-item `constexpr` queue model. In a C++17 constant expression, start with output zero and value 42. A successful dequeue writes 42 and marks the queue empty. Compare a condition evaluated in an `if` with the same condition used only in `sizeof(bool(condition))`. Assert output 42 and empty for the first, zero and nonempty for the second. Invert each expectation to check that the compiler rejects it. This models ordinary builds, not every static analysis definition of `CA_ASSUME`.
+
 ## Other techniques worth adopting
 
 | Technique | Lintpile example | Evidence to require |

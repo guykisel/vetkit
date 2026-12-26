@@ -6,6 +6,8 @@ The most useful report explains what a change made harder. For example, a UI edi
 
 The [architecture pack](../crates/lintpile-arch/src/lib.rs) checks direct forbidden dependencies, scoped forbidden imports, cycles, normalized cumulative component dependency and dependency stability. The last two are structural indicators. They cannot tell whether a particular feature is easy to change. See the [workspace policy](../lintpile.toml) for working examples.
 
+For build dependencies, [compare recorded reuse with clean builds](build-cache-trials.md) after changing a tool or profile. This requires an explicit trial, not just the source of a build script.
+
 The following cases use uncached checks against synthetic Build.cs files. Shared always declares a private dependency on UnrealEd. The policy forbids Game from depending on UnrealEd. Each row replaces the entire Game file. These are extraction probes, not compilable modules. Only architecture results are shown.
 
 | Game declaration | Observed exit and result | Interpretation |
@@ -18,6 +20,8 @@ The following cases use uncached checks against synthetic Build.cs files. Shared
 The [Build.cs reader](../crates/lintpile-arch/src/build_cs.rs) uses the C# syntax tree, not a search for quoted text. It records the first literal location for each name added with `Add` or `AddRange` on public, private and dynamically loaded module lists. It skips literal inactive `if` and preprocessor branches. Unknown target conditions keep both possibilities. It does not evaluate variables, helpers, string escapes or computed module names. These checks never execute the build script.
 
 Selecting a module manifest brings in unchanged manifests allowed by workspace filters. In the [scoped cycle regression](../crates/lintpile-cli/tests/regression.rs), editing B closes a cycle with unchanged A. The report names A, counts only B as scanned and omits an unrelated cycle. Git staged checks read both manifests from the index. [Execution](architecture.md#execution) describes the scope and policy inputs.
+
+The graph applies `workspace.max_text_read_bytes` to Cargo, Unity and Unreal manifests, including unchanged inputs. A file exactly at the limit is eligible. A larger file contributes no edges, not even those visible in a valid prefix. Check [source coverage](cli.md) before treating silence as success. Cycles and boundary violations supported by the remaining edges can still report, but graph-wide coupling and stability metrics are withheld when a required manifest exceeds the limit. The limit governs text analysis, not Git's temporary snapshot size or the total memory used by a scan.
 
 With a valid [Unity target](architecture.md#project-discovery), the module graph skips `.asmdef` files below folders ending in `~` under the project root's `Assets/` and `Packages/`. [Unity ignores these folders during import](https://docs.unity3d.com/6000.0/Documentation/Manual/SpecialFolders.html#hidden-assets). `Source~/` is ignored, but `Source~Copy/` and `Editor/` are not. Without a Unity target, architecture checks treat assembly definitions as ordinary manifests. This filter does not exclude files from text rules or resolve player-specific assembly constraints.
 
