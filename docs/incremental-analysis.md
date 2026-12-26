@@ -4,6 +4,12 @@ Review date 2026-12-23. Revisions in the source links are fixed. The experiment 
 
 **Keep content fingerprints. Test skipping unchanged cache writes first.** Then measure whether excluding entire generated directories during discovery saves enough work to justify changing traversal. A persistent analysis database can wait until repeated workspace queries account for a measured share of runtime.
 
+## Native analysis identity
+
+The first cache-enabled check in a process streams the executable through BLAKE3. The [analysis key](../crates/lintpile-engine/src/cache.rs) combines that digest with configuration, linter names and provider keys. Unchanged bytes can reuse results after a timestamp change. If the image cannot be read, the process skips both cache lookup and persistence. Uncached checks, staged checks and fixes do not need an executable digest.
+
+[Two builds of the same native pack](https://github.com/guykisel/lintpile/issues/614) had different behavior but the same version, path, length and restored modification time. A manually bumped cache generation or a Git revision alone would miss uncommitted rebuilds like these. Hashing costs one full executable read per cache-using process and can invalidate results for unrelated binary changes. Linux reads `/proc/self/exe`; elsewhere the installation must keep the running executable at its reported path until the first cached check. External inputs such as local rules still need their own provider keys.
+
 ## Local cache experiment
 
 On Windows with rustc 1.100.1 and Python 3.12.9, build the debug CLI with `mise exec -- cargo build --locked -p lintpile-cli`. The checkout was based on `ec5e6b3` with pending context and corpus changes. These are correctness observations from one local checkout, with no timing claims.
